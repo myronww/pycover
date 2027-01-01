@@ -7,6 +7,7 @@ pycover to the output of the gcov tool from the same version.  The other tests d
 import base64
 import collections
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -339,14 +340,136 @@ class CommandLineTests(PyCoverTestCase):
         self.pycover("--capture", code=2)
         self.pycover("--parse", "file.txt", code=2)
 
-    def test_not_implemented(self):
-        for option in ("--merge", "--remove", "--zerocounters"):
-            self.assertIn("not implemented", self.pycover(option, code=2).stderr)
+    def test_modifiers_need_a_trace_operation(self):
         for option in ("--checksum", "--derive-func-data", "--subtract=x"):
-            self.assertIn("not implemented", self.capture("-d", self.dir, option, code=2).stderr)
+            self.pycover("--zerocounters", "-d", self.dir, option, code=2)
 
     def test_no_data_files(self):
         self.assertIn("No .gcda files", self.capture("-d", self.dir, code=1).stderr)
+
+
+def trace(body, source="/src/a.c", testname=""):
+    return "TN:%s\nSF:%s\n%s\nend_of_record\n" % (testname, source, "\n".join(body.split()))
+
+
+class TraceFileTests(PyCoverTestCase):
+
+    ONE = trace("FN:1,f FN:5,g FNDA:2,f FNDA:0,g BRDA:2,0,0,2 BRDA:2,0,1,0 BRDA:6,0,0,- BRDA:6,0,1,- DA:1,2 DA:2,2 DA:6,0")
+    TWO = trace("FN:1,f FN:5,g FNDA:1,f FNDA:3,g BRDA:2,0,0,0 BRDA:2,0,1,1 BRDA:6,0,0,3 BRDA:6,0,1,0 DA:1,1 DA:2,1 DA:6,3")
+
+    def run_trace(self, *args, code=0):
+        """
+        Runs an operation and returns the lines of the output without the totals.
+        """
+        result = self.pycover("-o", self.path("out.info"), *args, code=code)
+        if code != 0:
+            self.assertFalse(os.path.exists(self.path("out.info")))
+            return result
+        with open(self.path("out.info")) as fh:
+            lines = fh.read().split()
+        os.unlink(self.path("out.info"))
+        return [line for line in lines if line.split(":")[0] not in pycover.GCovTraceFile.SUMMARY_KEYS]
+
+    def write_traces(self):
+        return self.write("one.info", self.ONE.encode()), self.write("two.info", self.TWO.encode())
+
+    def test_merge(self):
+        one, two = self.write_traces()
+        self.assertEqual(self.run_trace("--merge", one, two), trace(
+            "FN:1,f FN:5,g FNDA:3,f FNDA:3,g BRDA:2,0,0,2 BRDA:2,0,1,1 BRDA:6,0,0,3 BRDA:6,0,1,0 DA:1,3 DA:2,3 DA:6,3").split())
+
+    def test_merge_totals(self):
+        one, two = self.write_traces()
+        self.pycover("--merge", "-o", self.path("out.info"), one, two)
+        with open(self.path("out.info")) as fh:
+            lines = fh.read().split()
+        for total in ("FNF:2", "FNH:2", "BRF:4", "BRH:3", "LF:3", "LH:3"):
+            self.assertIn(total, lines)
+
+    def test_merge_keeps_tests_and_sources_apart(self):
+        one = self.write("one.info", (trace("DA:1,1", testname="x") + trace("DA:1,2", "/src/b.c", "x")).encode())
+        two = self.write("two.info", trace("DA:1,4", testname="y").encode())
+        self.assertEqual(self.run_trace("-m", one, two), [
+            "TN:x", "SF:/src/a.c", "DA:1,1", "end_of_record", "SF:/src/b.c", "DA:1,2", "end_of_record",
+            "TN:y", "SF:/src/a.c", "DA:1,4", "end_of_record"])
+
+    def test_merge_reads_lcov_formats(self):
+        body = trace("FN:1,4,ns::f(int,int) FNDA:2,ns::f(int,int) BRDA:2,e0,1,2 DA:1,2,abc")
+        self.assertEqual(self.run_trace("-m", self.write("one.info", body.encode())), body.split())
+
+    def test_merge_checksum_mismatch(self):
+        one = self.write("one.info", trace("DA:1,1,abc DA:2,1").encode())
+        two = self.write("two.info", trace("DA:1,1,xyz DA:2,1").encode())
+        self.run_trace("-m", one, two, code=1)
+        self.assertEqual(self.run_trace("-m", one, two, "--ignore-errors"), trace("DA:1,1,abc DA:2,1").split())
+        self.assertEqual(self.run_trace("-m", one, "--no-checksum"), trace("DA:1,1 DA:2,1").split())
+
+    def test_corrupt_trace_files(self):
+        one, _ = self.write_traces()
+        for content in ("junk", "DA:1,1\n", "SF:/a\nDA:1,1\n", "SF:/a\nDA:x,1\nend_of_record\n", "SF:/a\nDA:1,-1\nend_of_record\n",
+                        "SF:/a\nDA:1\nend_of_record\n", "SF:/a\nFNDA:1,f\nend_of_record\n", "SF:/a\nSF:/b\nend_of_record\n"):
+            bad = self.write("bad.info", content.encode())
+            self.assertIn("bad.info: Line", self.run_trace("-m", one, bad, code=1).stderr)
+            self.run_trace("-m", bad, "--ignore-errors", code=1)
+            self.assertIn("DA:1,2", self.run_trace("-m", one, bad, "--ignore-errors"))
+
+    def test_usage(self):
+        one, _ = self.write_traces()
+        self.run_trace("--merge", code=2)
+        self.run_trace("--remove", one, code=2)
+        self.pycover("--merge", one, code=2)
+        self.pycover("--zerocounters", code=2)
+        self.pycover("--zerocounters", "-d", self.dir, "extra", code=2)
+
+    def test_remove(self):
+        path = self.write("in.info", "".join(trace("DA:1,1", name) for name in ("/usr/include/x.h", "/src/gen.y", "/src/a.c")).encode())
+        self.assertEqual(self.run_trace("--remove", path, "/usr/*", "gen.?"), trace("DA:1,1").split())
+        self.assertIn("None of the source files", self.pycover("-r", path, "nope", "-o", path).stderr)
+        self.pycover("-r", path, "/usr/*", "-o", path)
+        with open(path) as fh:
+            self.assertNotIn("/usr/", fh.read())
+
+    def test_subtract(self):
+        one, two = self.write_traces()
+        both = self.write("both.info", (self.ONE + self.TWO).encode())
+        self.assertEqual(self.run_trace("-m", both, "--subtract", two), self.ONE.split())
+        # The counts do not go below zero and a block with nothing left was not executed
+        self.assertEqual(self.run_trace("-m", one, "--subtract", both), trace(
+            "FN:1,f FN:5,g FNDA:0,f FNDA:0,g BRDA:2,0,0,- BRDA:2,0,1,- BRDA:6,0,0,- BRDA:6,0,1,- DA:1,0 DA:2,0 DA:6,0").split())
+
+    def test_subtract_from_capture(self):
+        builder = FileBuilder()
+        self.write("t.gcno", builder.notes([BRANCH_FUNCTION]))
+        self.write("t.gcda", builder.data([(7, [5, 2])]))
+        baseline = self.write("base.info", trace("DA:2,4 DA:3,9", "/work/t.c").encode())
+        lines = self.capture("-d", self.dir, "--subtract", baseline)
+        self.assertEqual([line for line in lines if line.startswith("DA")], ["DA:2,1", "DA:3,0", "DA:4,5"])
+
+    def test_checksum(self):
+        source = self.write("a.c", b"int a;\n\tint b;\n")
+        path = self.write("in.info", trace("DA:1,1 DA:2,1", source).encode())
+        expected = [base64.b64encode(hashlib.md5(text).digest()).decode().rstrip("=") for text in (b"int a;", b"\tint b;")]
+        self.assertEqual(self.run_trace("-m", path, "--checksum"), trace("DA:1,1,%s DA:2,1,%s" % tuple(expected), source).split())
+        os.unlink(source)
+        self.run_trace("-m", path, "--checksum", code=1)
+        self.assertIn("DA:1,1", self.run_trace("-m", path, "--checksum", "--ignore-errors"))
+
+    def test_derive_function_data(self):
+        path = self.write("in.info", trace("FN:1,f FN:5,g FN:9,h FN:20,none FNDA:7,h DA:2,3 DA:3,9 DA:6,0 DA:9,1").encode())
+        lines = self.run_trace("-m", path, "--derive-func-data")
+        self.assertEqual([line for line in lines if line.startswith("FNDA")], ["FNDA:3,f", "FNDA:0,g", "FNDA:7,h"])
+
+    def test_zerocounters(self):
+        for name in ("a.gcda", "a.gcno", "keep.gcda", "a.c", "sub/b.gcda"):
+            self.write(name, b"")
+
+        def remaining():
+            return sorted(os.path.relpath(os.path.join(path, name), self.dir) for path, _, names in os.walk(self.dir) for name in names)
+
+        self.assertIn("Deleted 1 ", self.pycover("-z", "-d", self.dir, "-e", "keep*", "--no-recursion").stdout)
+        self.assertEqual(remaining(), ["a.c", "a.gcno", "keep.gcda", "sub/b.gcda"])
+        self.assertIn("Deleted 2 ", self.pycover("-z", "-d", self.dir, "-d", self.path("sub")).stdout)
+        self.assertEqual(remaining(), ["a.c", "a.gcno"])
 
 
 class ResourceTests(PyCoverTestCase):
