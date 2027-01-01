@@ -15,3 +15,8 @@
 *.gcda
 *.gcno
 *.info
+
+__pycache__/
+*.pyc
+tests/html_out/
+

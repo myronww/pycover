@@ -1,4 +1,4 @@
-#!/usr/bin/python -Wignore
+#!/usr/bin/env python3
 """
 This file contains documentation about the GCC compiler and the code coverage file formats that were taken
 from the 'filename' that is part of the GCC source.  I re-wrote the documentation some to attempt to clarify
@@ -108,6 +108,12 @@ are for.
     summary: uint32:checksum {count-summary} GCOV_COUNTERS
     count-summary:    uint32:num uint32:runs uint64:sum
             uint64:max uint64:sum_max
+
+NOTE: The descriptions above are from older versions of GCC.  Starting with GCC 9 there are no unit records, the blocks
+record only has the number of blocks, the header of a notes file has the working directory of the compiler and the only
+summary in a data file is an object summary with the number of runs and the sum of the maximum counters.  Starting with
+GCC 12 lengths are a count of bytes, strings are not padded and the header has a checksum.  A counter record where all of
+the counters are zero has a negative length and no data.  See README.md for a description of the current formats.
 
 The ANNOUNCE_FUNCTION record is the same as that in the note file, but without the source location.  The ARC_COUNTS 
 gives the counter values for those arcs that are instrumented.  The SUMMARY records give information about the whole
@@ -743,19 +749,16 @@ span.coverLegendCovHi
     @staticmethod
     def write_css(folder, filename="gcov.css"):
 
-        cssfile = open(filename, 'w')
-        cssfile.write(GenHTMLResources.GCOV_CSS)
-        cssfile.close()
+        with open(os.path.join(folder, filename), 'w') as cssfile:
+            cssfile.write(GenHTMLResources.GCOV_CSS)
 
         return
 
     @staticmethod
     def write_png(folder, filename, base64Buffer):
 
-        pngfile = open(filename, 'w')
-        pngbuffer = base64.b64decode(base64Buffer)
-        pngfile.write(pngbuffer)
-        pngfile.close()
+        with open(os.path.join(folder, filename), 'wb') as pngfile:
+            pngfile.write(base64.b64decode(base64Buffer))
 
         return
 
@@ -791,19 +794,37 @@ span.coverLegendCovHi
 
 
 import base64
-import operator
+import fnmatch
 import os
 import sys
 import struct
 
 from optparse import OptionGroup, OptionParser 
-from optparse import OptParseError, BadOptionError, OptionError, OptionConflictError, OptionValueError
+from optparse import OptParseError
 
 VERBOSE = True
 
 def vprint(content=""):
     if VERBOSE:
         print(content)
+
+def warn(content):
+    print("WARNING: %s" % content, file=sys.stderr)
+
+class GCovError(Exception):
+    """
+        Base class for the errors that are reported to the user without a traceback.
+    """
+
+class GCovFormatError(GCovError):
+    """
+        A notes or data file is corrupt, truncated or of an unsupported version.
+    """
+
+class GCovMismatchError(GCovError):
+    """
+        A data file does not belong to the notes file it is being combined with.
+    """
 
 class GCovInfoBranch:
     def __init__(self, lineno, blockno, branchno, taken=None):
@@ -906,7 +927,8 @@ class GCovInfoSourcefileWriter:
         if branchesCount > 0:
             for btrace in self.branch_traces:
                 if (btrace.taken_counter is not None):
-                    branchesHit = branchesHit + 1
+                    if btrace.taken_counter > 0:
+                        branchesHit = branchesHit + 1
                     fileHandle.write("BRDA:%d,%d,%d,%d\n" % (btrace.line_number, btrace.block_number, btrace.branch_number, btrace.taken_counter))
                 else:
                     fileHandle.write("BRDA:%d,%d,%d,-\n" % (btrace.line_number, btrace.block_number, btrace.branch_number))
@@ -925,7 +947,7 @@ class GCovInfoSourcefileWriter:
                 if ltrace.execution_count > 0:
                     linesHit = linesHit + 1
                 if ltrace.check_sum is not None:
-                    fileHandle.write("DA:%d,%d,%d\n" % (ltrace.line_number, ltrace.execution_count, ltrace.check_sum))
+                    fileHandle.write("DA:%d,%d,%s\n" % (ltrace.line_number, ltrace.execution_count, ltrace.check_sum))
                 else:
                     fileHandle.write("DA:%d,%d\n" % (ltrace.line_number, ltrace.execution_count))
 
@@ -953,266 +975,105 @@ class GCovInfoFileWriter:
         return
 
     @staticmethod
-    def get_sorted_keys(coverageMapItem):
-        sortedKeys = []
+    def trace_graph(funcGraph):
+        """
+            Dumps the blocks, arcs and counters of a function graph to the verbose log.
+        """
+        vprint ("")
+        vprint ("Function (%s : %d): Solved=%s" % (funcGraph.name, funcGraph.indent, funcGraph.solved))
 
-        keyLookupDictionary = {}
+        for blockIndex, block in enumerate(funcGraph.blocks):
+            vprint ("    Block (%d): Count=%s Locations=%s" % (blockIndex, block.count, block.locations))
 
-        funcGraphs = coverageMapItem.function_graphs
-
-        for fgraph in funcGraphs.values():
-            origSrc = fgraph.orig_source
-            fullSrc = fgraph.source
-
-            keyLookupDictionary[origSrc] = fullSrc
-
-        keyList = [k for k in keyLookupDictionary.keys()]
-        keyList.sort()
-
-        for okey in keyList:
-            fkey = keyLookupDictionary[okey]
-            sortedKeys.append(fkey)
-
-        return sortedKeys
-
-    TraceList = ["_sigbits",
-                 "_sputc", 
-                 "graph_loop_for",
-                 "graph_nestedbranch_simple"]
-
-    @staticmethod
-    def trace_graph(funcGraph, dumpinfo=False):
-
-        funcName = funcGraph.name
-
-        if (GCovInfoFileWriter.TraceList is not None) and operator.contains(GCovInfoFileWriter.TraceList, funcName):
-            dumpinfo = True
-
-        if dumpinfo is not None:
-            if dumpinfo:
-                vprint ("")
-                vprint ("Function (%s : %d): Solved=%s" % (funcGraph.name, funcGraph.indent, funcGraph.solved))
-                vprint ("+--------------------------------------------------------------------------------------------------------+")
-                vprint ("")
-
-                lastBlockIndex = len(funcGraph.blocks)
-                blockIndex = 0
-
-                while blockIndex < lastBlockIndex:
-                    block = funcGraph.blocks[blockIndex]
-
-                    vprint ("    Block (%d): LineNo=%s IsBranchLanding=%s IsCallSite=%s IsExceptionLanding=%s IsReturnLanding=%s HasRelevantBranches=%s" % \
-                        (blockIndex, block.line_no, block.is_branch_landing, block.is_call_site, block.is_exception_landing, block.is_return_landing, block.has_relevant_branches))
-
-                    vprint ("        PRED ARCS:")
-
-                    collectionLen = len(block.arcs_predecessors)
-                    cindex = 0
-
-                    if collectionLen > 0:
-                        while cindex < collectionLen:
-                            arc = block.arcs_predecessors[cindex]
-                            vprint ("            (%d) - DestBlockNo=%d Fake=%s FallThru=%s OnTree=%s IsRelevantBranch=%s IsExceptionBranch=%s" % \
-                                    (cindex, arc.dest_block, arc.has_flag_fake, arc.has_flag_fall_through, arc.has_flag_on_tree, arc.is_relevant_branch, arc.is_exception_branch))
-                            cindex += 1
-                    else:
-                        vprint ("            (EMPTY)")
-
-                    vprint ("        SUCC ARCS:")
-
-                    collectionLen = len(block.arcs_successors)
-                    cindex = 0
-
-                    if collectionLen > 0:
-                        while cindex < collectionLen:
-                            arc = block.arcs_successors[cindex]
-                            vprint ("            (%d) - DestBlockNo=%d Fake=%s FallThru=%s OnTree=%s IsRelevantBranch=%s IsReturnBranch=%s IsExceptionBranch=%s" % \
-                                    (cindex, arc.dest_block, arc.has_flag_fake, arc.has_flag_fall_through, arc.has_flag_on_tree, arc.is_relevant_branch, arc.is_return_branch, arc.is_exception_branch))
-                            cindex += 1
-                    else:
-                        vprint ("            (EMPTY)")
-
-                    vprint ("        LINES:")
-
-                    collectionLen = 0
-                    if block.lines is not None:
-                        collectionLen = len(block.lines)
-                    else:
-                        vprint ("            (EMPTY)")
-
-                    cindex = 0
-
-                    while(cindex < collectionLen):
-                        line = block.lines[cindex]
-                        vprint ("            (%d) - %s" % (line.number, line.content))
-                        cindex += 1
-
-                    vprint("")
-
-                    blockIndex += 1
-                    #end while(blockIndex < lastBlockIndex)
-
-                blockIndex = 0
-
-                vprint ("|  BLOCK  |  ARC  |  COUNTER  |")
-
-                while blockIndex < lastBlockIndex:
-                    block = funcGraph.blocks[blockIndex]
-
-                    collectionLen = len(block.arcs_successors)
-                    cindex = 0
-
-                    if collectionLen > 0:
-                        while cindex < collectionLen:
-                            arc = block.arcs_successors[cindex]
-                            arcIndexStr = ("%d" % cindex).center(7)
-                            if arc.counter is None:
-                                arcCounterStr = "     -     "
-                            else:
-                                arcCounterStr = ("%d" % arc.counter).center(11)
-                            if cindex == 0:
-                                blkIndexStr = ("%d" % blockIndex).center(9)
-                            else:
-                                blkIndexStr = "         "
-                            vprint ("|%s|%s|%s|" % (blkIndexStr, arcIndexStr, arcCounterStr))
-                            cindex += 1
-
-                    blockIndex += 1
-                    #end while(blockIndex < lastBlockIndex)
-
-                vprint ("")
-                vprint ("+--------------------------------------------------------------------------------------------------------+")
-                vprint ("")
-                vprint ("")
-            #end if dumpinfo:
-            else:
-                vprint ("Function (%s : %d): Solved=%s" % (funcGraph.name, funcGraph.indent, funcGraph.solved))
+            for arc in block.arcs_successors:
+                vprint ("        -> %d Counter=%s Fake=%s FallThru=%s OnTree=%s" % \
+                    (arc.dest_block, arc.counter, arc.has_flag_fake, arc.has_flag_fall_through, arc.has_flag_on_tree))
 
         return
 
     def write_sourcefile_section(self, coverageMapItem, testname=None):
         """
-            Takes a coverage map item and writes a source file section to the output tracefile. 
+            Takes a coverage map item and writes a source file section to the output tracefile
+            for each source file that contributed code to the object file.
         """
 
         sectionTestname = self.test_name
         if testname is not None:
             sectionTestname = testname
 
-        sourcesMap = coverageMapItem.sources_map
+        sourceWriters = {}
+        sourceLines = {}
 
-        sourcesMapKeys = GCovInfoFileWriter.get_sorted_keys(coverageMapItem)
+        def get_writer(sourcefile):
+            if sourcefile not in sourceWriters:
+                sourceWriters[sourcefile] = GCovInfoSourcefileWriter(sourcefile, sectionTestname)
+                sourceLines[sourcefile] = {}
+            return sourceWriters[sourcefile]
 
-        writableFileCount = 0
-        for sourcefile in sourcesMapKeys:
+        for funcGraph in coverageMapItem.function_graphs.values():
+
+            # The compiler generates artificial functions, for example to run static
+            # initializers.  They do not correspond to code that the user wrote.
+            if funcGraph.artificial:
+                continue
+
+            if not funcGraph.solved:
+                GCovInfoFileWriter.trace_graph(funcGraph)
+                continue
+
+            get_writer(funcGraph.source).add_function_trace(funcGraph.name, funcGraph.line_no, funcGraph.execution_count)
+
+            # A function can contain lines from several source files and several functions, such
+            # as template instances, can contain the same line, so combine the lines by source.
+            for (sourcefile, lineNumber), (lineCount, lineBlocks) in funcGraph.get_line_coverage().items():
+                get_writer(sourcefile)
+                lineEntry = sourceLines[sourcefile].setdefault(lineNumber, [0, []])
+                lineEntry[0] += lineCount
+                lineEntry[1].extend(lineBlocks)
+
+        writableFiles = []
+        for sourcefile in sorted(sourceWriters):
             if os.path.isabs(sourcefile):
-                writableFileCount += 1
+                writableFiles.append(sourcefile)
+            else:
+                warn("Skipping source file '%s', its location could not be determined." % sourcefile)
 
-        if writableFileCount > 0:
+        if len(writableFiles) > 0:
             # --------------------------------------------------
             # Write out the Testcase name
             # --------------------------------------------------
-            self.trace_file.write("TN:%s\n" % self.test_name)
+            self.trace_file.write("TN:%s\n" % sectionTestname)
 
-            for sourcefile in sourcesMapKeys:
-                if not os.path.isabs(sourcefile):
-                    continue
+        for sourcefile in writableFiles:
+            sourcefileWriter = sourceWriters[sourcefile]
 
-                sourceGraphs = sourcesMap[sourcefile]
+            for lineNumber, (lineCount, lineBlocks) in sorted(sourceLines[sourcefile].items()):
+                sourcefileWriter.add_line_trace(lineNumber, lineCount)
 
-                sourcefileWriter = GCovInfoSourcefileWriter(sourcefile, sectionTestname)
+                relevantBlockIndex = 0
+                for block in lineBlocks:
+                    branchArcs = block.get_branch_arcs()
 
-                for funcGraph in sourceGraphs.values():
+                    for branchIndex, arc in enumerate(branchArcs):
+                        # A branch in a block that was never executed is reported as '-'
+                        takenCounter = arc.counter if block.count > 0 else None
+                        sourcefileWriter.add_branch_trace(lineNumber, relevantBlockIndex, branchIndex, takenCounter)
 
-                    if funcGraph.solved:
-                        GCovInfoFileWriter.trace_graph(funcGraph)
+                    if len(branchArcs) > 0:
+                        relevantBlockIndex += 1
 
-                        sourcefileWriter.add_function_trace(funcGraph.name, funcGraph.line_no, funcGraph.execution_count)
-
-                        blockWithLinesCounter = 0
-
-                        lastBlockIndex = len(funcGraph.blocks)
-                        blockIndex = 0
-                        relevantBlockIndex = 0
-                        relevantBranchIndex = 0
-
-                        branchLineNo = None
-
-                        while blockIndex < lastBlockIndex:
-                            block = funcGraph.blocks[blockIndex]
-
-                            hasLines = False
-                            if (block.lines is not None) and (len(block.lines) > 0):
-                                hasLines = True
-
-                            blockExecCount = 0
-                            for arc in block.arcs_successors:
-                                taken = arc.counter
-                                blockExecCount += taken
-
-                            if hasLines:
-                                for line in block.lines:
-                                    lineNumber = line.number
-                                    if lineNumber > 0:
-                                        branchLineNo = lineNumber
-                                        checksum = None
-                                        sourcefileWriter.add_line_trace(line.number, blockExecCount, checksum)
-
-                                relevantBlockIndex = 0
-                                relevantBranchIndex = 0
-
-                            if block.has_relevant_branches:
-                                if block.is_call_site:
-                                    for arc in block.arcs_successors:
-                                        if not arc.has_flag_fake:
-                                            relevantBranchIndex += 1
-                                else:
-                                    for arc in block.arcs_successors:
-                                        takenCounter = arc.counter
-                                        if blockExecCount > 0:
-                                            sourcefileWriter.add_branch_trace(branchLineNo, relevantBlockIndex, relevantBranchIndex, takenCounter)
-                                        else:
-                                            sourcefileWriter.add_branch_trace(branchLineNo, relevantBlockIndex, relevantBranchIndex, None)
-
-                                        relevantBranchIndex += 1
-                                    relevantBlockIndex += 1
-                            else:
-                                if block.is_loop:
-                                    loopToBlockNo = None
-                                    for arc in block.arcs_successors:
-                                        if arc.dest_block < blockIndex:
-                                            loopToBlockNo = arc.dest_block - 1
-                                            break
-
-                                    if loopToBlockNo is not None:
-                                        loopToBlock = funcGraph.blocks[loopToBlockNo]
-                                        for line in loopToBlock.lines:
-                                            branchLineNo = line.number
-                                        for arc in block.arcs_successors:
-                                            takenCounter = arc.counter
-                                            if blockExecCount > 0:
-                                                sourcefileWriter.add_branch_trace(branchLineNo, relevantBlockIndex, relevantBranchIndex, takenCounter)
-                                            else:
-                                                sourcefileWriter.add_branch_trace(branchLineNo, relevantBlockIndex, relevantBranchIndex, None)
-
-                                            relevantBranchIndex += 1
-                                        relevantBlockIndex += 1
-
-                            blockIndex += 1
-                            #end while(blockIndex < lastBlockIndex)
-                    else:
-                        GCovInfoFileWriter.trace_graph(funcGraph, True)
-
-                sourcefileWriter.write_to(self.trace_file)
+            sourcefileWriter.write_to(self.trace_file)
 
         return
 
-GCOVIO_STRINGPADDING = ['\x00\x00\x00\x00', '\x00\x00\x00', '\x00\x00', '\x00']
-
 class GCovIOConst:
 
-    GCOV_VERSION_3_4_0    = 0x30400
-    GCOV_VERSION_3_3_0    = 0x30300
+    # The oldest major version of GCC with the header and record layout that is understood here
+    GCOV_VERSION_MINIMUM = 9
+
+    # Starting with this major version of GCC, lengths are stored as a count of bytes instead of
+    # 4 byte words, strings are not padded and the file header has an additional checksum
+    GCOV_VERSION_BYTE_LENGTHS = 12
 
     BBG_FILE_MAGIC    = b'gbbg'
     GCNO_FILE_MAGIC   = b'oncg'
@@ -1226,7 +1087,7 @@ class GCovIOConst:
     GCOV_TAG_ARCS             = 0x01430000
     GCOV_TAG_LINES            = 0x01450000
     GCOV_TAG_COUNTER_BASE     = 0x01a10000
-    GCOV_TAG_OBJECT_SUMMARY   = 0xa1000000 # Obsolete
+    GCOV_TAG_OBJECT_SUMMARY   = 0xa1000000
     GCOV_TAG_PROGRAM_SUMMARY  = 0xa3000000
 
     #GCNO_SOURCEFILE = 0x80000001
@@ -1250,35 +1111,46 @@ class GCovIOConst:
     GCOV_FLAG_ARC_FAKE = 2
     GCOV_FLAG_ARC_FALLTHROUGH = 4
 
+    # The entry and exit blocks are always the first two blocks of a function
+    ENTRY_BLOCK = 0
+    EXIT_BLOCK = 1
+
 class GCovIOFileHeader():
     """
         uint32:magic 
         uint32:version 
         uint32:stamp
-        uint32:unexec_blocks
+        uint32:checksum (GCC 12 and later)
+        string:cwd (notes files only)
+        uint32:unexec_blocks (notes files only)
     """
-    def __init__(self, magic, version, stamp, cwd=None, unexec_blocks=None):
+    def __init__(self, magic, version, stamp, cwd=None, unexec_blocks=None, checksum=None):
         self.magic = magic
         self.version = version
         self.stamp = stamp
         self.cwd = cwd
         self.unexec_blocks = unexec_blocks
+        self.checksum = checksum
         return
 
 class GCovIORecordHeader():
     """
         uint32:tag uint32:length
+
+        The length is a count of 'length_unit' bytes.  A negative length is used for a counter
+        record where all of the counters are zero, such a record has no data.
     """
-    def __init__(self, tag, length):
+    def __init__(self, tag, length, length_unit=4):
         self.tag = tag
         self.length = length
+        self.length_unit = length_unit
         return
 
 class GCovIORecord():
     """
         A gcov record consists of a header followed by a data buffer.  The head contains a 
         tag and length member.  The tag indicates the type of record and the length indicates
-        the size of the buffer in 4 byte words.
+        the size of the buffer in 4 byte words, or in bytes starting with GCC 12.
 
              Record => [Header] [Buffer]
 
@@ -1299,8 +1171,8 @@ class GCovIORecord():
 
             NullString => [Length: 0]
     """
-    def __init__(self, tag, length, itemsData):
-        self.header = GCovIORecordHeader(tag, length)
+    def __init__(self, tag, length, itemsData, lengthUnit=4):
+        self.header = GCovIORecordHeader(tag, length, lengthUnit)
         self.items_data=itemsData
         return
 
@@ -1311,6 +1183,10 @@ class GCovIORecord():
             tagType = GCovIOConst.GCOVIO_TAGTYPE_STR[tagKey]
         strval = "Type=%s Length=%d Data=%r" % (tagType, self.header.length, self.items_data)
         return strval
+
+    def Print(self):
+        print(str(self))
+        return
 
 class GCovIO():
     """
@@ -1341,6 +1217,7 @@ class GCovIO():
     """
     def __init__(self, filename=None, header=None, records=None, is_notes=False):
         self.pack_str32 = GCovIOConst.PACKUINT32
+        self.length_unit = 4
 
         self.filename = filename
         self.header = header
@@ -1348,7 +1225,7 @@ class GCovIO():
         self.is_notes = is_notes
         return
 
-    def load(self, filename=None, detectEndianess=True, ):
+    def load(self, filename=None, detectEndianess=True):
         if filename is not None:
             self.filename = filename
 
@@ -1376,14 +1253,13 @@ class GCovIO():
         if self.filename is None:
             raise IOError("GCovIO: save 'Filename' not set")
 
-        try:
-            fileHandle = open(self.filename, 'w')
+        for record in self.records:
+            if not isinstance(record, GCovIORecord):
+                raise ValueError("GCovIO: save is not possible after the records have been unpacked.")
 
+        with open(self.filename, 'wb') as fileHandle:
             self._save_header(fileHandle)
             self._save_records(fileHandle)
-        finally:
-            if fileHandle is not None:
-                fileHandle.close()
 
         return
 
@@ -1391,28 +1267,42 @@ class GCovIO():
 
         magic = GCovIO.read_quad_char(fileHandle)
 
+        littleMagic = GCovIOConst.GCNO_FILE_MAGIC if self.is_notes else GCovIOConst.GCDA_FILE_MAGIC
+        bigMagic = GCovIOConst.GCNO_FILE_MAGIC_BIGENDIAN if self.is_notes else GCovIOConst.GCDA_FILE_MAGIC_BIGENDIAN
+
+        if magic not in (littleMagic, bigMagic):
+            raise GCovFormatError("Not a gcov %s file, magic=%r" % ("notes" if self.is_notes else "data", magic))
+
         if detectEndianess:
-            if (magic == GCovIOConst.GCDA_FILE_MAGIC_BIGENDIAN):
-                print ("Big Endian GCDA")
+            if magic == bigMagic:
                 self.pack_str32 = GCovIOConst.PACKUINT32_BIGENDIAN
-            elif magic == GCovIOConst.GCNO_FILE_MAGIC_BIGENDIAN:
-                print ("Big Endian GCNO")
-                self.pack_str32 = GCovIOConst.PACKUINT32_BIGENDIAN
-            elif magic == GCovIOConst.GCDA_FILE_MAGIC:
-                print ("Little Endian GCDA")
-            elif magic == GCovIOConst.GCNO_FILE_MAGIC:
-                print ("Little Endian GCNO")
+            else:
+                self.pack_str32 = GCovIOConst.PACKUINT32
 
         version = GCovIO.read_quad_char(fileHandle)
-        stamp = GCovIO.read_uint32(fileHandle)
+        majorVersion = GCovIO.decode_major_version(version, self.pack_str32)
+
+        if majorVersion < GCovIOConst.GCOV_VERSION_MINIMUM:
+            raise GCovFormatError("Unsupported file version %r, files from GCC %d or later are required." % \
+                (version, GCovIOConst.GCOV_VERSION_MINIMUM))
+
+        self.length_unit = 4
+        if majorVersion >= GCovIOConst.GCOV_VERSION_BYTE_LENGTHS:
+            self.length_unit = 1
+
+        stamp = GCovIO.read_uint32(fileHandle, self.pack_str32)
+
+        checksum = None
+        if majorVersion >= GCovIOConst.GCOV_VERSION_BYTE_LENGTHS:
+            checksum = GCovIO.read_uint32(fileHandle, self.pack_str32)
 
         cwd = None
         unexc_blocks = None
         if self.is_notes:
-            cwd = GCovIO.read_string(fileHandle, strip=True)
-            unexc_blocks = GCovIO.read_uint32(fileHandle)
+            cwd = GCovIO.read_string(fileHandle, self.pack_str32, self.length_unit)
+            unexc_blocks = GCovIO.read_uint32(fileHandle, self.pack_str32)
 
-        self.header = GCovIOFileHeader(magic, version, stamp, cwd=cwd, unexec_blocks=unexc_blocks)
+        self.header = GCovIOFileHeader(magic, version, stamp, cwd=cwd, unexec_blocks=unexc_blocks, checksum=checksum)
 
         return
 
@@ -1420,64 +1310,79 @@ class GCovIO():
 
         self.records = []
 
-        curPos = fileHandle.tell()
+        while fileHandle.tell() < fileSize:
 
-        while (curPos < fileSize):
+            nxtRecord = GCovIO.read_record(fileHandle, self.pack_str32, self.length_unit)
 
-            bytesRemaining = fileSize - curPos
-            if bytesRemaining < 8:
-                vprint ("Reached the end of file without enough bytes remaining to read a complete record.")
-                vprint ("filename=%s" % self.filename)
-                vprint ("bytesRemaining=%d" % bytesRemaining)
-
-                extraBuffer = fileHandle.read(bytesRemaining)
-                extraBytes = ""
-
-                for byte in extraBuffer:
-                    extraBytes += "0x%x " % byte
-
-                vprint ("extraBytes=%s" % extraBytes)
-
-                break
-
-            nxtRecord = GCovIO.read_record(fileHandle)
-
+            # A tag of zero marks the end of the records
             if nxtRecord is None:
                 break
 
             self.records.append(nxtRecord)
 
-            curPos = fileHandle.tell()
-
         return
 
     def _save_header(self, fileHandle):
 
-        magic = self.header.magic
-        version = self.header.version
-        stamp = self.header.stamp
+        GCovIO.write_quad_char(fileHandle, self.header.magic)
+        GCovIO.write_quad_char(fileHandle, self.header.version)
+        GCovIO.write_uint32(fileHandle, self.header.stamp, self.pack_str32)
 
-        GCovIO.write_quad_char(fileHandle, magic)
-        GCovIO.write_quad_char(fileHandle, version)
-        GCovIO.write_uint32(fileHandle, stamp)
+        if self.header.checksum is not None:
+            GCovIO.write_uint32(fileHandle, self.header.checksum, self.pack_str32)
+
+        if self.is_notes:
+            GCovIO.write_string(fileHandle, self.header.cwd, self.pack_str32, self.length_unit)
+            GCovIO.write_uint32(fileHandle, self.header.unexec_blocks, self.pack_str32)
 
         return
 
     def _save_records(self, fileHandle):
 
         for record in self.records:
-            GCovIO.write_record(fileHandle, record)
+            GCovIO.write_record(fileHandle, record, self.pack_str32)
+
+        # Data files are terminated with a tag of zero
+        if not self.is_notes:
+            GCovIO.write_uint32(fileHandle, 0, self.pack_str32)
 
         return
+
+    @staticmethod
+    def decode_major_version(version, packStr=GCovIOConst.PACKUINT32):
+        """
+            The version is a 4 character string that is stored as a uint32, for example '408R' for
+            GCC 4.8, 'A94*' for GCC 9.4 and 'B33*' for GCC 13.3.
+        """
+        digits = version
+        if packStr == GCovIOConst.PACKUINT32:
+            digits = version[::-1]
+
+        if digits[0:1].isdigit():
+            return int(digits[0:1])
+
+        if not (digits[0:1].isalpha() and digits[1:2].isdigit()):
+            raise GCovFormatError("Un-recognized file version %r" % version)
+
+        return (digits[0] - ord('A')) * 10 + int(digits[1:2])
+
+    @staticmethod
+    def read_bytes(fileHandle, count):
+        """
+            Reads exactly 'count' bytes or raises an error if the file is truncated.
+        """
+        remaining = os.fstat(fileHandle.fileno()).st_size - fileHandle.tell()
+        if count > remaining:
+            raise GCovFormatError("Unexpected end of file, needed %d bytes but only %d remain." % (count, remaining))
+
+        return fileHandle.read(count)
 
     @staticmethod
     def read_quad_char(fileHandle):
         """
             uint32:  byte3 byte2 byte1 byte0 | byte0 byte1 byte2 byte3
         """
-        quadByte = fileHandle.read(4)
-        if len(quadByte) < 4:
-            vprint ("ERROR: Problem reading UInt32, not enough bytes left in record. quadByte=%s" % quadByte)
+        quadByte = GCovIO.read_bytes(fileHandle, 4)
 
         return quadByte
 
@@ -1486,9 +1391,7 @@ class GCovIO():
         """
             uint32:  byte3 byte2 byte1 byte0 | byte0 byte1 byte2 byte3
         """
-        quadByte = fileHandle.read(4)
-        if len(quadByte) < 4:
-            vprint ("ERROR: Problem reading UInt32, not enough bytes left in record. quadByte=%s" % quadByte)
+        quadByte = GCovIO.read_bytes(fileHandle, 4)
 
         val, = struct.unpack(packStr, quadByte)
 
@@ -1507,33 +1410,38 @@ class GCovIO():
         return val
 
     @staticmethod
-    def read_string(fileHandle, packStr=GCovIOConst.PACKUINT32, strip=True):
+    def read_string(fileHandle, packStr=GCovIOConst.PACKUINT32, lengthUnit=4):
         """
             string: uint32:0 | uint32:length char* char:0 padding
             padding: | char:0 | char:0 char:0 | char:0 char:0 char:0
         """
+        strLen = GCovIO.read_uint32(fileHandle, packStr) * lengthUnit
 
-        wordLength = GCovIO.read_uint32(fileHandle, packStr)
-        strLen = wordLength * 4
-
-        strVal = fileHandle.read(strLen).rstrip(b"\0")
-
-        return strVal
+        return GCovIO.read_bytes(fileHandle, strLen).rstrip(b"\0")
 
     @staticmethod
-    def read_record(fileHandle, packStr=GCovIOConst.PACKUINT32):
+    def read_record(fileHandle, packStr=GCovIOConst.PACKUINT32, lengthUnit=4):
         """
             record: header data
             header: uint32:tag uint32:length
               data: item*
+
+            Returns None if the end of records marker, a tag of zero, was found.
         """
         recordTag = GCovIO.read_uint32(fileHandle, packStr)
+        if recordTag == 0:
+            return None
+
         recordLength = GCovIO.read_uint32(fileHandle, packStr)
 
-        byteLen = recordLength * 4
-        recordItemsData = fileHandle.read(byteLen)
+        # If all of the counters are zero, then the length is negated and the counters are omitted
+        if recordLength & 0x80000000:
+            recordLength -= 0x100000000
+            recordItemsData = b""
+        else:
+            recordItemsData = GCovIO.read_bytes(fileHandle, recordLength * lengthUnit)
 
-        return GCovIORecord(recordTag, recordLength, recordItemsData)
+        return GCovIORecord(recordTag, recordLength, recordItemsData, lengthUnit)
 
     @staticmethod
     def unpack_uint32(buffer, pos, packStr=GCovIOConst.PACKUINT32):
@@ -1560,21 +1468,22 @@ class GCovIO():
         return val, cpos
 
     @staticmethod
-    def unpack_string(buffer, pos, packStr=GCovIOConst.PACKUINT32):
+    def unpack_string(buffer, pos, packStr=GCovIOConst.PACKUINT32, lengthUnit=4):
         """
+            Returns None for a NULL string.
         """
         #Note: The comma is important because the return type from struct.unpack_from is a tuple
-        strWords, = struct.unpack_from(packStr, buffer, pos)
+        strUnits, = struct.unpack_from(packStr, buffer, pos)
         cpos = pos + 4
 
         val = None
 
-        if strWords > 0:
-            strlen = strWords * 4
+        if strUnits > 0:
+            strlen = strUnits * lengthUnit
             strend = cpos + strlen
 
             buffSlice = buffer[cpos: strend]
-            val = buffSlice.rstrip(b'\x00').decode()
+            val = os.fsdecode(buffSlice.rstrip(b'\x00'))
 
             cpos = cpos + strlen
 
@@ -1613,60 +1522,47 @@ class GCovIO():
         return
 
     @staticmethod
-    def write_string(fileHandle, val):
+    def write_string(fileHandle, val, packStr=GCovIOConst.PACKUINT32, lengthUnit=4):
         """
             string: uint32:0 | uint32:length char* char:0 padding
             padding: | char:0 | char:0 char:0 | char:0 char:0 char:0
         """
-        valLen = len(val)
-        padlen = valLen % 4
-
-        fileHandle.write(val)
-
-        if (val[valLen - 1] == 'x00') and (padlen == 0):
+        if not val:
+            GCovIO.write_uint32(fileHandle, 0, packStr)
             return
 
-        fileHandle.write(GCOVIO_STRINGPADDING[padlen])
+        # There is always at least one NUL, followed by the padding up to the next length unit
+        buffer = val + b"\0"
+        buffer += b"\0" * (-len(buffer) % lengthUnit)
+
+        GCovIO.write_uint32(fileHandle, len(buffer) // lengthUnit, packStr)
+        fileHandle.write(buffer)
 
         return
 
     @staticmethod
-    def write_record(fileHandle, record):
+    def write_record(fileHandle, record, packStr=GCovIOConst.PACKUINT32):
         """
             record: header data
             header: uint32:tag uint32:length
               data: item*
         """
-        recordTag = record.tag
-        GCovIO.write_uint32(fileHandle, recordTag)
-
-        recordLength = record.length
-        GCovIO.write_uint32(fileHandle, recordLength)
-
-        recordItemsData = record.items_data
-        GCovIO.write_uint32(fileHandle, recordItemsData)
+        GCovIO.write_uint32(fileHandle, record.header.tag, packStr)
+        GCovIO.write_uint32(fileHandle, record.header.length & 0xffffffff, packStr)
+        fileHandle.write(record.items_data)
 
         return
 
 class GCovCoverageMapItem:
-    def __init__(self, dataLeaf, funcGraphs):
+    def __init__(self, dataLeaf, funcGraphs, stamp=None):
         self.data_leaf = dataLeaf
+        self.stamp = stamp
         self.function_graphs = {}
-        self.sources_map = {}
         for fgraph in funcGraphs:
-            self.function_graphs.update({fgraph.indent: fgraph})
+            self.function_graphs[fgraph.indent] = fgraph
 
-            funcSource = fgraph.source
-
-            if funcSource in self.sources_map:
-                srcFuncGraphDict = self.sources_map[funcSource]
-                srcFuncGraphDict.update({fgraph.indent: fgraph})
-            else:
-                srcFuncGraphDict = {fgraph.indent: fgraph}
-                self.sources_map.update({funcSource: srcFuncGraphDict})
-
-        self.object_traces = None
-        self.program_traces = None
+        self.object_traces = []
+        self.program_traces = []
 
 class GCovTraceSummary:
     def __init__(self, funcTraces, objectTraces, programTraces):
@@ -1675,9 +1571,10 @@ class GCovTraceSummary:
         self.program_traces = programTraces
 
 class GCovFunctionTrace:
-    def __init__(self, ident, checksum, counters = None):
+    def __init__(self, ident, linenoChecksum, cfgChecksum, counters = None):
         self.indent = ident
-        self.check_sum = checksum
+        self.lineno_checksum = linenoChecksum
+        self.cfg_checksum = cfgChecksum
         self.counters = counters
         return
 
@@ -1685,57 +1582,66 @@ class GCovFunctionTrace:
         self.counters = counters
         return
 
-class GCovDataCounterBaseRecord:
+class GCovDataRecord():
     """
+        Base class for the unpacked records of a data file.
+    """
+    def __init__(self, header):
+        self.header = header
+        return
+
+    def Print(self):
+        print(str(self))
+        return
+
+class GCovDataCounterBaseRecord(GCovDataRecord):
+    """
+        header uint64:count*
     """
     def __init__(self, header, counters):
-        self.header = header
+        GCovDataRecord.__init__(self, header)
         self.counters = counters
+        return
 
-class GCovDataFunctionAnnouncementRecord():
+    def __str__(self):
+        return "Counters: Count=%d Values=%s" % (len(self.counters), self.counters)
+
+class GCovDataFunctionAnnouncementRecord(GCovDataRecord):
     """
-        header uint32:ident uint32:checksum
+        header uint32:ident uint32:lineno_checksum uint32:cfg_checksum
     """
-    def __init__(self, header, ident, checksum):
-        self.header = header
+    def __init__(self, header, ident, linenoChecksum, cfgChecksum):
+        GCovDataRecord.__init__(self, header)
         self.indent = ident
-        self.check_sum = checksum
+        self.lineno_checksum = linenoChecksum
+        self.cfg_checksum = cfgChecksum
         return
 
-class GCovDataObjectSummaryRecord():
-    """"""
+    def __str__(self):
+        return "Function: Ident=%d LineNoCheckSum=0x%x CfgCheckSum=0x%x" % (self.indent, self.lineno_checksum, self.cfg_checksum)
+
+class GCovDataObjectSummaryRecord(GCovDataRecord):
+    """
+        header uint32:runs uint32:sum_max
+    """
     def __init__(self, header, runs, summax):
-        self.header = header
+        GCovDataRecord.__init__(self, header)
         self.runs = runs
         self.sum_max = summax
         return
 
-class GCovDataProgramSummaryRecord():
-    """"""
-    def __init__(self, header, checksum, num, runs, sum, max, summax):
-        self.header = header
-        self.check_sum = checksum
-        self.num = num
-        self.runs = runs
-        self.sum = sum
-        self.max = max
-        self.sum_max = summax
-        return
+    def __str__(self):
+        return "ObjectSummary: Runs=%d SumMax=%d" % (self.runs, self.sum_max)
 
 class GCovDataFile(GCovIO):
     """
     The data file contains the following records.
 
-    [TranslationUnit] [Summary:object] [FunctionData]*
-
-        data: {unit function-data* summary:object summary:program*}*
-
-    TranslationUnit: header uint32:checksum
+    [Summary:object] [FunctionData]*
 
     FunctionData: announce_function present arc_counts
 
         announce_function: header uint32:ident uint32:lineno_checksum uint32:cfg_checksum
-        present: header uint32: present
         arc_counts: header uint64:count*
 
     """
@@ -1768,9 +1674,6 @@ class GCovDataFile(GCovIO):
 
         record = self.records[index]
         if isinstance(record, GCovIORecord):
-            cpos = 0
-            buffer = record.items_data
-
             swapRecord = GCovDataFile.unpack_record(record, self.pack_str32)
 
             self.records[index] = swapRecord
@@ -1798,28 +1701,26 @@ class GCovDataFile(GCovIO):
                 tag = record.header.tag
 
                 if tag == GCovIOConst.GCOV_TAG_FUNCTION:
-                    if currentTrace is not None:
-                        functionTraces.append(currentTrace)
-                    currentTrace = GCovFunctionTrace(record.indent, record.check_sum)
-
-                elif tag == GCovIOConst.GCOV_TAG_OBJECT_SUMMARY:
-                    if currentTrace is not None:
-                        functionTraces.append(currentTrace)
                     currentTrace = None
 
+                    # An empty announcement is a placeholder for a function without any data
+                    if record.header.length > 0:
+                        currentTrace = GCovFunctionTrace(record.indent, record.lineno_checksum, record.cfg_checksum)
+                        functionTraces.append(currentTrace)
+
+                elif tag == GCovIOConst.GCOV_TAG_OBJECT_SUMMARY:
                     objectTraces.append(record)
 
                 elif tag == GCovIOConst.GCOV_TAG_PROGRAM_SUMMARY:
-                    if currentTrace is not None:
-                        functionTraces.append(currentTrace)
-                    currentTrace = None
-
                     programTraces.append(record)
 
                 elif tag == GCovIOConst.GCOV_TAG_COUNTER_BASE:
-                    currentTrace.apply_arc_counters(record.counters)
+                    if currentTrace is not None:
+                        currentTrace.apply_arc_counters(record.counters)
+
                 else:
-                    print("Skipping Unknown record type tag=0x%x" % tag)
+                    # Counters that are not used for coverage, such as value profiling counters
+                    vprint("Skipping record type tag=0x%x" % tag)
 
                 recordIndex += 1
 
@@ -1829,44 +1730,41 @@ class GCovDataFile(GCovIO):
 
     @staticmethod
     def unpack_record(record, packStr=GCovIOConst.PACKUINT32):
-        swapRecord = None
+        swapRecord = record
         cpos = 0
 
         tag = record.header.tag
         header = record.header
         buffer = record.items_data
 
+        # Records that are not understood are left as they are, the file format is designed
+        # to allow them to be skipped
         if tag == GCovIOConst.GCOV_TAG_FUNCTION:
-            swapRecord = GCovDataFile.unpack_function_announcement(header, buffer, cpos, packStr)
+            if header.length > 0:
+                swapRecord = GCovDataFile.unpack_function_announcement(header, buffer, cpos, packStr)
         elif tag == GCovIOConst.GCOV_TAG_COUNTER_BASE:
             swapRecord = GCovDataFile.unpack_counter_base(header, buffer, cpos, packStr)
         elif tag == GCovIOConst.GCOV_TAG_OBJECT_SUMMARY:
             swapRecord = GCovDataFile.unpack_object_summary(header, buffer, cpos, packStr)
-        elif tag == GCovIOConst.GCOV_TAG_PROGRAM_SUMMARY:
-            swapRecord = GCovDataFile.unpack_program_summary(header, buffer, cpos, packStr)
-        else:
-            raise IOError("Un-recognized tag (0x%x) found at record index in file." % (tag))
 
         return swapRecord
 
     @staticmethod
     def unpack_counter_base(header, buffer, pos, packStr=GCovIOConst.PACKUINT32):
         """
-            announce_function: header uint32:ident uint32:checksum string:name string:source uint32:lineno
+            arc_counts: header uint64:count*
         """
         cpos = pos
 
-        counterLength = header.length / 2
-        counterIndex = 0
+        counterCount = abs(header.length) * header.length_unit // 8
 
-        counters = []
-
-        while counterIndex < counterLength:
-            nextValue, cpos = GCovIO.unpack_uint64(buffer, cpos, packStr)
-            if nextValue == 386547056640:
-                pass
-            counters.append(nextValue)
-            counterIndex += 1
+        if header.length < 0:
+            counters = [0] * counterCount
+        else:
+            counters = []
+            while len(counters) < counterCount:
+                nextValue, cpos = GCovIO.unpack_uint64(buffer, cpos, packStr)
+                counters.append(nextValue)
 
         rval = GCovDataCounterBaseRecord (header, counters)
 
@@ -1875,14 +1773,15 @@ class GCovDataFile(GCovIO):
     @staticmethod
     def unpack_function_announcement(header, buffer, pos, packStr=GCovIOConst.PACKUINT32):
         """
-            announce_function: header uint32:ident uint32:checksum string:name string:source uint32:lineno
+            announce_function: header uint32:ident uint32:lineno_checksum uint32:cfg_checksum
         """
         cpos = pos
 
         ident, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
-        checksum, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
+        lineno_checksum, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
+        cfg_checksum, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
 
-        rval = GCovDataFunctionAnnouncementRecord(header, ident, checksum)
+        rval = GCovDataFunctionAnnouncementRecord(header, ident, lineno_checksum, cfg_checksum)
 
         return rval
 
@@ -1896,24 +1795,6 @@ class GCovDataFile(GCovIO):
         summax, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
 
         rval = GCovDataObjectSummaryRecord(header, runs, summax)
-
-        return rval
-
-    @staticmethod
-    def unpack_program_summary(header, buffer, pos, packStr=GCovIOConst.PACKUINT32):
-        """
-        """
-        cpos = pos
-        eob = len(buffer)
-
-        checksum, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
-        num, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
-        runs, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
-        sum_max, cpos = GCovIO.unpack_uint64(buffer, cpos, packStr)
-        max, cpos = GCovIO.unpack_uint64(buffer, cpos, packStr)
-        summax, cpos = GCovIO.unpack_uint64(buffer, cpos, packStr)
-
-        rval = GCovDataProgramSummaryRecord(header, checksum, num, runs, sum, max, summax)
 
         return rval
 
@@ -1932,21 +1813,19 @@ class GCovGraphArc():
         self.has_flag_fall_through = ((flags & GCovIOConst.GCOV_FLAG_ARC_FALLTHROUGH) > 0)
         self.has_flag_on_tree = ((flags & GCovIOConst.GCOV_FLAG_ARC_ON_TREE) > 0)
 
-        self.is_relevant_branch = False
-        self.is_return_branch = False
-        self.is_exception_branch = False
+        # The index of the block that the arc starts from, assigned when the arc is applied to a graph
+        self.source_block = None
+        return
 
     def Print(self):
         print("        GCovGraphArc:")
         print("            DestBlock=%d" % self.dest_block)
         print("            Flags=%d" % self.flags)
-        print("            ArcId=%d" % self.arc_id)
-        print("            Counter=%d" % self.counter)
-        print("            HasFlagFake=%d" % self.has_flag_fake)
-        print("            HasFlagFallThrough=%d" % self.has_flag_fall_through)
-        print("            HasFlagOnTree=%d" % self.has_flag_on_tree)
-        print("            IsRelevantBranch=" + self.is_relevant_branch)
-        print("            IsExceptionBranch=" + self.is_exception_branch)
+        print("            ArcId=%s" % self.arc_id)
+        print("            Counter=%s" % self.counter)
+        print("            HasFlagFake=%s" % self.has_flag_fake)
+        print("            HasFlagFallThrough=%s" % self.has_flag_fall_through)
+        print("            HasFlagOnTree=%s" % self.has_flag_on_tree)
 
         return
 
@@ -1970,22 +1849,32 @@ class GCovGraphBlock():
     def __init__(self, blockNumber):
         self.block_number = blockNumber
         self.lines = None
-        self.line_no = 0
+
+        # The (source, line numbers) pairs for the code in this block
+        self.locations = []
+
+        # The number of times the block was executed, None until the graph is solved
+        self.count = None
 
         self.arcs_successors = []
         self.arcs_predecessors = []
-
-        self.is_branch_landing = False
-        self.is_call_site = False
-        self.is_loop = False
-        self.is_exception_landing = False
-        self.is_return_landing = False
-        self.has_relevant_branches = False
         return
+
+    def get_branch_arcs(self):
+        """
+            Gets the arcs out of this block that are branches.  A fake arc is the path taken when a
+            call does not return, for example because of a call to exit, which is not a branch.
+        """
+        realArcs = [arc for arc in self.arcs_successors if not arc.has_flag_fake]
+        if len(realArcs) < 2:
+            return []
+        return realArcs
 
     def Print(self):
         print("    GCovGraphBlock (%d):" % self.block_number)
-        print("        HasRelevantBranches=%r" % self.has_relevant_branches)
+
+        for arc in self.arcs_successors:
+            arc.Print()
 
         if self.lines is not None:
             for line in self.lines:
@@ -2007,13 +1896,14 @@ class GCovGraphFunction():
         self.name = functionAnnouncement.name
         self.artificial = functionAnnouncement.artificial
         self.source = functionAnnouncement.source
-        self.orig_source = self.source
         self.line_no = functionAnnouncement.line_no
         self.blocks = None
         self.block_count = 0
         self.execution_count = 0
 
-        self.has_catch = False
+        # The source file that the lines being added belong to, this carries over from one line
+        # set to the next
+        self.line_source = self.source
 
         self.solved = False
 
@@ -2044,6 +1934,7 @@ class GCovGraphFunction():
         fromBlock.arcs_successors = arcset.arcs
 
         for arcTo in arcset.arcs:
+            arcTo.source_block = fromBlockNumber
             arcTo.arc_id = nextArcId
             nextArcId += 1
 
@@ -2053,29 +1944,46 @@ class GCovGraphFunction():
 
         return nextArcId
 
-    def apply_counters(self, counters):
-        counterIndex = 0
-        for block in self.blocks:
-            for arc in block.arcs_successors:
-                if (arc.flags & GCovIOConst.GCOV_FLAG_ARC_FAKE) == 0 and \
-                  (arc.flags & GCovIOConst.GCOV_FLAG_ARC_ON_TREE) == 0:
-                    if arc.counter is None:
-                        arc.counter = 0
-                    counterVal = counters[counterIndex]
-                    arc.counter += counterVal
-                    counterIndex += 1
+    def get_counted_arcs(self):
+        """
+            Gets the arcs that have a counter in the data file, in the order of the counters.
+        """
+        return [arc for block in self.blocks for arc in block.arcs_successors if not arc.has_flag_on_tree]
 
-        if counterIndex != len(counters):
-            print("WARNING: Not all of the counters were used.")
+    def apply_counters(self, counters):
+        countedArcs = self.get_counted_arcs()
+
+        if len(countedArcs) != len(counters):
+            raise GCovMismatchError("Function '%s' has %d counters, expected %d." % (self.name, len(counters), len(countedArcs)))
+
+        for arc, counterVal in zip(countedArcs, counters):
+            arc.counter = (arc.counter or 0) + counterVal
 
         return
 
     def apply_line_set(self, lineset):
 
-        blockNumber = lineset.block_number
-
-        block = self.blocks[blockNumber]
+        block = self.blocks[lineset.block_number]
         block.lines = lineset.lines
+
+        for line in lineset.lines:
+            if line.number == 0:
+                self.line_source = line.content
+                block.locations.append((self.line_source, []))
+            else:
+                if len(block.locations) == 0:
+                    block.locations.append((self.line_source, []))
+                block.locations[-1][1].append(line.number)
+
+        return
+
+    def map_sources(self, sourceMap):
+        """
+            Replaces the source file names from the notes file using the dictionary provided.
+        """
+        self.source = sourceMap[self.source]
+        for block in self.blocks:
+            block.locations = [(sourceMap[source], numbers) for source, numbers in block.locations]
 
         return
 
@@ -2086,8 +1994,7 @@ class GCovGraphFunction():
         blockCount = basicBlock.block_count
         blockIndex = 0
         while(blockIndex < blockCount):
-            blockNumber = blockIndex + 1
-            block = GCovGraphBlock(blockNumber)
+            block = GCovGraphBlock(blockIndex)
             self.blocks.append(block)
 
             blockIndex += 1
@@ -2095,371 +2002,173 @@ class GCovGraphFunction():
         return
 
     def reset_counters(self):
-        counterIndex = 0
         for block in self.blocks:
+            block.count = None
             for arc in block.arcs_successors:
                 arc.counter = None
+        self.solved = False
         return
 
     def reset_unknowns(self):
-        counterIndex = 0
+        """
+            Resets the values that are calculated by solve_graph.
+        """
         for block in self.blocks:
+            block.count = None
             for arc in block.arcs_successors:
-                if (arc.flags & GCovIOConst.GCOV_FLAG_ARC_FAKE) != 0 or \
-                  (arc.flags & GCovIOConst.GCOV_FLAG_ARC_ON_TREE) != 0:
+                if arc.has_flag_on_tree:
                     arc.counter = None
-        return
-
-    WALKSTATE_NONE = 0
-    WALKSTATE_BRANCHCHAIN = 1
-
-    WALKSTATE_STRINGS = ["WALKSTATE_NONE", "WALKSTATE_BRANCHCHAIN"]
-
-    def set_post_processed_fields(self):
-
-        vprint ("Post Processing Graph for '%s'" % self.name)
-
-        if (self.name == "_sputc"):
-            pass
-
-        blocksList = self.blocks
-        blocksLen = len(self.blocks)
-
-        lastBlockNo = blocksLen - 1
-        lastBlock = blocksList[lastBlockNo]
-
-        blockIndex = 0
-
-        fakePredCount = 0
-        for parc in lastBlock.arcs_predecessors:
-            if parc.has_flag_fake:
-                fakePredCount = fakePredCount + 1
-
-        exceptionBlock = None
-        exceptionBlockNo = None
-
-        if fakePredCount >= (len(lastBlock.arcs_predecessors) - 1):
-            exceptionBlock = lastBlock
-            exceptionBlock.is_exception_landing = True
-            exceptionBlockNo = lastBlockNo
-
-        returnBlock = None
-        returnBlockNo = None
-
-        if fakePredCount == 0:
-            returnBlock = lastBlock
-            returnBlock.is_return_landing = True
-            returnBlockNo = lastBlockNo
-        else:
-            returnBlockNo = lastBlockNo - 1
-            returnBlock = blocksList[returnBlockNo]
-            returnBlock.is_return_landing = True
-
-        # -------------------------------------------------------------------------
-        # Find and mark all the call site blocks and all the branches that are 
-        # return branches
-        # -------------------------------------------------------------------------
-        while(blockIndex < blocksLen):
-            nxtBlock = blocksList[blockIndex]
-
-            succLen = len(nxtBlock.arcs_successors)
-            predLen = len(nxtBlock.arcs_predecessors)
-
-            setCallBranch = False
-
-            for sarc in nxtBlock.arcs_successors:
-                destBlockNo = sarc.dest_block
-                if sarc.has_flag_fake and (exceptionBlock is not None) and (destBlockNo == exceptionBlock.block_number):
-                    sarc.is_exception_branch = True
-                    nxtBlock.is_call_site = True
-                    setCallBranch = True
-
-                if sarc.dest_block == returnBlockNo:
-                    sarc.is_return_branch = True
-
-            noFakePredArcs = True
-            for parc in nxtBlock.arcs_predecessors:
-                if parc.has_flag_fake:
-                    noFakePredArcs = False
-
-            if (predLen > 1) and noFakePredArcs:
-                nxtBlock.is_branch_landing = True
-
-            blockIndex += 1
-
-        # -------------------------------------------------------------------------
-        # Find and mark all the blocks that have relevant branches
-        # -------------------------------------------------------------------------
-        blockIndex = 0
-
-        walkStack = []
-        walkState = GCovGraphFunction.WALKSTATE_NONE
-
-        nxtBlock = None
-        prevBlock = None
-
-        while(blockIndex < blocksLen):
-            prevBlock = nxtBlock
-            nxtBlock = blocksList[blockIndex]
-
-            vprint ("Block(%d) - %s" % (blockIndex, GCovGraphFunction.WALKSTATE_STRINGS[walkState]))
-
-            hasLines = False
-            if (nxtBlock.lines is not None) and (len(nxtBlock.lines) > 0):
-                hasLines = True
-
-            successorCount = len(nxtBlock.arcs_successors)
-
-            #-------------------------------------------------------------------------------
-            # This path is for processing sequences that began with a call-site
-            #-------------------------------------------------------------------------------
-            if walkState == GCovGraphFunction.WALKSTATE_BRANCHCHAIN:
-                if hasLines or successorCount < 2:
-                    if len(walkStack) > 0:
-                        if not prevBlock.is_call_site:
-                            will_branch = len(prevBlock.arcs_successors) > 1
-
-                            if will_branch:
-                                while(True):
-                                    if len(walkStack) == 0:
-                                        break
-
-                                    sidx, sblk = walkStack.pop()
-
-                                    sblk.has_relevant_branches = True
-                                    for arc in sblk.arcs_successors:
-                                        arc.is_relevant_branch = True
-                                    #end while(True):
-                        else:
-                            while(True):
-                                if len(walkStack) == 0:
-                                    break
-
-                                sidx, sblk = walkStack.pop()
-                                #end while(True):
-                    walkStack = []
-                    walkState = GCovGraphFunction.WALKSTATE_NONE
-                else:
-                    walkStack.append((blockIndex, nxtBlock))
-
-            #-------------------------------------------------------------------------------
-            # This path initiates the start of the processing of a decision chain
-            #-------------------------------------------------------------------------------
-            if walkState == GCovGraphFunction.WALKSTATE_NONE:
-                #---------------------------------------------------------------------------------
-                # If a block has lines and has more than one successor arc, it must be the start
-                # of a relevant branch chain.
-                #---------------------------------------------------------------------------------
-                if hasLines:
-                    if (successorCount > 1):
-                            walkState = GCovGraphFunction.WALKSTATE_BRANCHCHAIN
-                            walkStack.append((blockIndex, nxtBlock))
-                    else:
-                        walkState = GCovGraphFunction.WALKSTATE_NONE
-                else:
-                    if (successorCount > 1):
-                        isloop = False
-                        for arc in nxtBlock.arcs_successors:
-                            if arc.dest_block < blockIndex:
-                                isloop = True
-
-                        if isloop:
-                            nxtBlock.is_loop = True
-                    else:
-                        walkState = GCovGraphFunction.WALKSTATE_NONE
-
-            blockIndex += 1
-
-        vprint ("")
-        vprint ("")
-
+        self.solved = False
         return
 
     def solve_graph(self):
         """
-                 Solves the function graph for the missing arc counts using the counts provided to apply_counters.  solve_graph 
-            requires that at least one call to apply_counters has been made with the correct counter data.  You can make reapeated
-            calls to apply_counters to apply multiple counter data sets.  Then call solve_graph to solve the graph.  To empty the
-            graph counters use reset_counters.
+                 Solves the function graph for the missing arc counts using the counts provided to apply_counters.  You can
+            make repeated calls to apply_counters to apply multiple counter data sets.  Then call solve_graph to solve the
+            graph.  If apply_counters was never called, then the function was not executed and all of the counts are zero.
+            To empty the graph counters use reset_counters.
+
+            The flow into a block is equal to the flow out of it, so a block where all of the arcs on one side are known has
+            a known count, and if the count and all but one of the arcs on a side are known, then the last arc is known also.
         """
+        self.reset_unknowns()
 
-        block = None
+        for arc in self.get_counted_arcs():
+            if arc.counter is None:
+                arc.counter = 0
 
-        # If the there is a counter value for the first block, then the block was entered
-        # and we can solve the graph
-        zeroBlock = self.blocks[0]
-        if zeroBlock.arcs_successors[0].counter is not None:
+        entryBlock = self.blocks[GCovIOConst.ENTRY_BLOCK]
+        blocksToSolve = list(self.blocks)
 
-            #Next solve the graph for the unknown counters
-            revisitList = []
-            revisitList.extend(self.blocks)
+        while len(blocksToSolve) > 0:
+            block = blocksToSolve.pop()
 
-            lastRevisitCount = 0
-            blocksToSolve = []
+            sides = [arcs for arcs in (block.arcs_predecessors, block.arcs_successors) if len(arcs) > 0]
 
-            while(True):
+            if block.count is None:
+                # The compiler does not record the abnormal arcs, such as the ones from a longjmp.  If these
+                # are the only arcs into a block, then like gcov treat the block as if it was never entered.
+                if len(block.arcs_predecessors) == 0 and block is not entryBlock:
+                    block.count = 0
 
-                if (len(blocksToSolve) == 0):
-                    revisitCount = len(revisitList)
-
-                    if (revisitCount > 0):
-                        if (revisitCount == lastRevisitCount):
-                            raise IndexError("ERROR: Unsolvable function graph.")
-
-                        lastRevisitCount = revisitCount
-
-                        blocksToSolve = revisitList
-                        revisitList = []
-                    else:
+                for arcs in sides:
+                    if all(arc.counter is not None for arc in arcs):
+                        block.count = sum(arc.counter for arc in arcs)
                         break
 
-                block = blocksToSolve.pop()
+            if block.count is not None:
+                for arcs in sides:
+                    unknownArcs = [arc for arc in arcs if arc.counter is None]
+                    if len(unknownArcs) == 1:
+                        unknownArc = unknownArcs[0]
+                        unknownArc.counter = block.count - sum(arc.counter for arc in arcs if arc is not unknownArc)
 
-                predecessorUnknown = 0
-                successorUnknown = 0
+                        # Solving the arc could make it possible to solve the blocks at both ends
+                        blocksToSolve.append(self.blocks[unknownArc.source_block])
+                        blocksToSolve.append(self.blocks[unknownArc.dest_block])
 
-                predecessorCount = len(block.arcs_predecessors)
-                successorCount = len(block.arcs_successors)
+        for block in self.blocks:
+            if block.count is None or any(arc.counter is None for arc in block.arcs_successors):
+                raise GCovFormatError("Unsolvable function graph for '%s'." % self.name)
 
-                for arc in block.arcs_predecessors:
-                    if arc.counter is None:
-                        predecessorUnknown += 1
-
-                for arc in block.arcs_successors:
-                    if arc.counter is None:
-                        successorUnknown += 1
-
-                # If a block has no predecessors or no successors we have to solve its arc counts from another block, no need to revisit
-                if (predecessorCount == 0) or (successorCount == 0):
-                    pass
-
-                # If a block has an unknown on both sides then put the block in the revisit list
-                elif ((predecessorUnknown > 0) and (successorUnknown > 0)):
-                    revisitList.append(block)
-
-                # If a block only has one unknown and it is an unknown predecessor then solve it here
-                elif (predecessorUnknown == 1):
-                    succSum = 0
-                    for arc in block.arcs_successors:
-                        succSum += arc.counter
-
-                    predSum = 0
-
-                    unknownArc = None
-                    for arc in block.arcs_predecessors:
-                        if arc.counter is None:
-                            unknownArc = arc
-                        else:
-                            predSum += arc.counter
-
-                    unknownArc.counter = succSum - predSum
-
-                # If a block only has one unknown and it is an unknown successsor then solve it here
-                elif successorUnknown == 1:
-                    predSum = 0
-                    for arc in block.arcs_predecessors:
-                        predSum += arc.counter
-
-                    succSum = 0
-
-                    unknownArc = None
-                    for arc in block.arcs_successors:
-                        if arc.counter is None:
-                            unknownArc = arc
-                        else:
-                            succSum += arc.counter
-
-                    unknownArc.counter = predSum - succSum
-
-                # Otherwise the block has two unsolved arcs on one side of the block, push it to the revisit list
-                else:
-                    revisitList.append(block)
-
-                #end while(True)
-            blocksLen = len(self.blocks)
-            if blocksLen > 0:
-                self.execution_count = 0
-
-                executionCount = 0
-
-                entryBlock = self.blocks[0]
-                for arc in entryBlock.arcs_successors:
-                    arcCounter = arc.counter
-                    executionCount += arcCounter
-
-                self.execution_count = executionCount
-        
-        else:
-            # If there was no counter on the zeroBlock then the method has not been entered
-            # so we can just zero all the couters.
-            for nxtBlock in self.blocks:
-                for arc in nxtBlock.arcs_predecessors:
-                    arc.counter = 0
-                for arc in nxtBlock.arcs_successors:
-                    arc.counter = 0
-
-
-        
-
+        self.execution_count = self.blocks[GCovIOConst.ENTRY_BLOCK].count
         self.solved = True
 
-        return sum
+        return
+
+    def get_line_coverage(self):
+        """
+            Gets a dictionary of (source, line number) to (execution count, blocks), where the blocks are the ones that
+            have branches that belong to the line.  The graph must be solved.
+
+            The blocks are assigned to lines in the same way as the 'add_line_counts' function of gcov, a block belongs to
+            the last line of each of the source files that it has code from.
+        """
+        lineCounts = {}
+        lineBlocks = {}
+
+        lastBlockIndex = len(self.blocks) - 1
+
+        for blockIndex, block in enumerate(self.blocks):
+            for source, numbers in block.locations:
+                if len(numbers) == 0:
+                    continue
+
+                for number in numbers:
+                    lineCounts[(source, number)] = lineCounts.get((source, number), 0) + block.count
+
+                if 0 < blockIndex < lastBlockIndex:
+                    lineBlocks.setdefault((source, max(numbers)), []).append(block)
+
+        coverage = {}
+        for location, count in lineCounts.items():
+            blocks = lineBlocks.get(location, [])
+            if len(blocks) > 0:
+                count = GCovGraphFunction.count_line_executions(blocks)
+            coverage[location] = (count, blocks)
+
+        return coverage
 
     @staticmethod
-    def has_relevant_descendant_block_call_chain(blockList, blockListLen, block, blockIndex):
+    def count_line_executions(blocks):
+        """
+                 Counts the number of times that a line made of several blocks was executed.  The sum of the counts of the
+            blocks would be too high, a line such as 'if (a && b)' has more than one block but is only executed once.  As
+            gcov does, count the times the line was entered from another line and the times that it looped back to itself.
+        """
+        members = set(block.block_number for block in blocks)
 
-        isRelevant = False
+        count = 0
+        remaining = {}
 
-        followOnBlock = None
-        followOnBlockNo = None
+        for block in blocks:
+            for arc in block.arcs_predecessors:
+                if arc.source_block not in members:
+                    count += arc.counter
 
-        for sarc in block.arcs_successors:
-            if not sarc.has_flag_fake:
-                followOnBlockNo = sarc.dest_block
-                followOnBlock = blockList[followOnBlockNo]
+            remaining[block.block_number] = [[arc.dest_block, arc.counter] for arc in block.arcs_successors \
+                if arc.dest_block in members and arc.counter > 0]
 
-        if (followOnBlock is not None):
-            if followOnBlock.is_call_site:
-                if (followOnBlock.lines is None) or (len(followOnBlock.lines) == 0):
-                    isRelevant = GCovGraphFunction.has_relevant_descendant_block_call_chain(blockList, blockListLen, followOnBlock, followOnBlockNo)
-            else:
-                if len(followOnBlock.arcs_successors) > 1:
-                    isRelevant = True
+        # Find the loops with a depth first search.  Each loop found is counted and then removed, which
+        # uses up at least one of the arcs.  A block without a path back to the current path can not be
+        # part of a loop so it does not have to be visited again.
+        for start in sorted(members):
+            path = [start]
+            pathArcs = []
 
-            if isRelevant:
-                followOnBlock.has_relevant_branches = True
-                for sarc in followOnBlock.arcs_successors:
-                    sarc.is_relevant_branch = True
+            while len(path) > 0:
+                nextArc = None
+                for arc in remaining[path[-1]]:
+                    if arc[1] > 0:
+                        nextArc = arc
+                        break
 
-        return isRelevant
+                if nextArc is None:
+                    path.pop()
+                    if len(pathArcs) > 0:
+                        # This arc leads to a dead end
+                        pathArcs.pop()[1] = 0
+                    continue
 
-    @staticmethod
-    def has_relevant_descendant_block_else(blockList, blockListLen, block, blockIndex):
+                pathArcs.append(nextArc)
 
-        isRelevant = False
+                if nextArc[0] not in path:
+                    path.append(nextArc[0])
+                    continue
 
-        followOnBlock = None
-        followOnBlockNo = None
+                loopStart = path.index(nextArc[0])
+                loopArcs = pathArcs[loopStart:]
+                loopCount = min(arc[1] for arc in loopArcs)
+                count += loopCount
 
-        for sarc in block.arcs_successors:
-            if not sarc.has_flag_fake:
-                followOnBlockNo = sarc.dest_block
-                followOnBlock = blockList[followOnBlockNo]
+                for arc in loopArcs:
+                    arc[1] -= loopCount
 
-        if (followOnBlock is not None):
-            if followOnBlock.is_call_site:
-                if (followOnBlock.lines is None) or (len(followOnBlock.lines) == 0):
-                    isRelevant = GCovGraphFunction.has_relevant_descendant_block_call_chain(blockList, blockListLen, followOnBlock, followOnBlockNo)
-            else:
-                if len(followOnBlock.arcs_successors) > 1:
-                    isRelevant = True
+                # Continue the search from the block where the loop started
+                del path[loopStart + 1:]
+                del pathArcs[loopStart:]
 
-            if isRelevant:
-                followOnBlock.has_relevant_branches = True
-                for sarc in followOnBlock.arcs_successors:
-                    sarc.is_relevant_branch = True
-
-        return isRelevant
+        return count
 
 class GCovNotesArcSetRecord():
     """
@@ -2515,13 +2224,12 @@ class GCovNotesFunctionAnnouncementRecord():
         return
 
     def Print(self):
-        print("Function: Ident=%d LineNoCheckSum%d CfgCheckSum=%d LineNo=%d Name=%s Source%s" % (self.indent, self.lineno_checksum, self.cfg_checksum, self.line_no, self.name, self.source))
+        print("Function: Ident=%d LineNoCheckSum=%d CfgCheckSum=%d LineNo=%d Name=%s Source=%s" % (self.indent, self.lineno_checksum, self.cfg_checksum, self.line_no, self.name, self.source))
         return
 
 class GCovNotesFile(GCovIO):
     """
-        The BASIC_BLOCK record holds per-bb flags.  The number of blocks
-        can be inferred from its data length.  There is one ARCS record per
+        The BASIC_BLOCK record holds the number of blocks.  There is one ARCS record per
         basic block.  The number of arcs from a bb is implicit from the
         data length.  It enumerates the destination bb and per-arc flags.
         There is one LINES record per basic block, it enumerates the source
@@ -2538,13 +2246,12 @@ class GCovNotesFile(GCovIO):
 
         The notes file contains the following records
         
-        note: unit function-graph*
-        unit: header int32:checksum string:source
+        note: function-graph*
         function-graph: announce_function basic_blocks {arcs | lines}*
         announce_function: header int32:ident
             int32:lineno_checksum int32:cfg_checksum
             string:name string:source int32:start_lineno int32:start_column int32:end_lineno
-        basic_block: header int32:flags*
+        basic_block: header int32:block_count
         arcs: header int32:block_no arc*
         arc:  int32:dest_block int32:flags
             lines: header int32:block_no line*
@@ -2577,9 +2284,6 @@ class GCovNotesFile(GCovIO):
 
         record = self.records[index]
         if isinstance(record, GCovIORecord):
-            cpos = 0
-            buffer = record.items_data
-
             swapRecord = GCovNotesFile.unpack_record(record, self.pack_str32)
 
             self.records[index] = swapRecord
@@ -2620,15 +2324,12 @@ class GCovNotesFile(GCovIO):
                         elif tag == GCovIOConst.GCOV_TAG_LINES:
                             currentGraph.apply_line_set(record)
                         else:
-                            print("WARNING: Skipping Unknown record type tag=0x%x" % tag)
+                            # Records such as the condition coverage information of GCC 14
+                            vprint("Skipping record type tag=0x%x" % tag)
                     else:
-                        print("WARNING: Skipping un-announce function record of type tag=0x%x" % tag)
+                        warn("Skipping un-announced function record of type tag=0x%x" % tag)
 
                 recordIndex += 1
-
-            # Go through the function graphs and set the context inferred fields
-            for currentGraph in functionGraphs:
-                currentGraph.set_post_processed_fields()
 
             self.graphs = functionGraphs
 
@@ -2651,8 +2352,6 @@ class GCovNotesFile(GCovIO):
             swapRecord = GCovNotesFile.unpack_line_set(header, buffer, cpos, packStr)
         elif tag == GCovIOConst.GCOV_TAG_BLOCKS:
             swapRecord = GCovNotesFile.unpack_basic_block(header, buffer, cpos, packStr)
-        else:
-            raise IOError("Un-recognized tag (0x%x) found in file." % (tag))
 
         return swapRecord
 
@@ -2666,7 +2365,7 @@ class GCovNotesFile(GCovIO):
 
         blockNumber, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
 
-        arcCount = int((header.length - 1) / 2)
+        arcCount = (len(buffer) - cpos) // 8
         arcSet = []
 
         while arcCount > 0:
@@ -2685,7 +2384,7 @@ class GCovNotesFile(GCovIO):
     @staticmethod
     def unpack_basic_block(header, buffer, pos, packStr=GCovIOConst.PACKUINT32):
         """
-            header uint32:flags*
+            header uint32:block_count
         """
         cpos = pos
 
@@ -2705,9 +2404,9 @@ class GCovNotesFile(GCovIO):
         lineno_checksum, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
         cfg_checksum, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
 
-        name, cpos = GCovIO.unpack_string(buffer, cpos, packStr)
+        name, cpos = GCovIO.unpack_string(buffer, cpos, packStr, header.length_unit)
         artificial, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
-        source, cpos = GCovIO.unpack_string(buffer, cpos, packStr)
+        source, cpos = GCovIO.unpack_string(buffer, cpos, packStr, header.length_unit)
 
         lineno, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
 
@@ -2735,8 +2434,9 @@ class GCovNotesFile(GCovIO):
         while True:
             lineno, cpos = GCovIO.unpack_uint32(buffer, cpos, packStr)
 
+            linestr = None
             if lineno == 0:
-                linestr, cpos = GCovIO.unpack_string(buffer, cpos, packStr)
+                linestr, cpos = GCovIO.unpack_string(buffer, cpos, packStr, header.length_unit)
 
             if (lineno == 0) and (linestr is None):
                 break
@@ -2747,34 +2447,34 @@ class GCovNotesFile(GCovIO):
         rval = GCovNotesLineSetRecord(header, blockNumber, lineset)
         return rval
 
-class GCovScanContext:
-
-    def __init__(self, includeFilters, excludeFilters):
-        self.include_filters = includeFilters
-        self.exclude_filters = excludeFilters
-        self.files_found = []
-
 class GCovProcessor:
 
     def __init__(self, basePathDataList = None, basePathGraphList=None, basePathCodeList=None, 
-                 basePathIncludeList=None, includeFilter=None, excludeFilter=None):
+                 basePathIncludeList=None, includeFilter=None, excludeFilter=None, recursive=True, ignoreErrors=False):
+        """
+            The 'includeFilter' and 'excludeFilter' are semi-colon separated lists of file name patterns.
+        """
         self.base_path_data_list = basePathDataList
         self.base_path_graph_list = basePathGraphList
         self.base_path_code_list = basePathCodeList
         self.base_path_include_list = basePathIncludeList
 
-        self.include_filters = []
-        self.exclude_filters = []
+        self.include_filters = GCovProcessor._split_filter(includeFilter)
+        self.exclude_filters = GCovProcessor._split_filter(excludeFilter)
 
-        if includeFilter is not None:
-            self.include_filters = includeFilter.split(':')
+        self.recursive = recursive
+        self.ignore_errors = ignoreErrors
 
-        if excludeFilter is not None:
-            self.exclude_filters = excludeFilter.split(':')
-
+        self.data_file_count = 0
         self.coverage_map = {}
 
         return
+
+    @staticmethod
+    def _split_filter(patternList):
+        if patternList is None:
+            return []
+        return [pattern for pattern in patternList.split(';') if pattern != ""]
 
     def add_base_path_code(self, path):
         if self.base_path_code_list is None:
@@ -2810,21 +2510,13 @@ class GCovProcessor:
 
     def generate_trace_file(self, traceFilename, testname=None):
         """
-            TODO: Code the generate output method
+            Writes the coverage map to a trace file (.info file).
         """
-        traceFile = None
-
-        try:
-            traceFile = open(traceFilename, 'w')
-
+        with open(traceFilename, 'w', encoding='utf-8', errors='surrogateescape') as traceFile:
             infoWriter = GCovInfoFileWriter(traceFile, testname)
 
             for coverageMapItem in self.coverage_map.values():
                 infoWriter.write_sourcefile_section(coverageMapItem)
-
-        finally:
-            if traceFile is not None:
-                traceFile.close()
 
         return
 
@@ -2836,54 +2528,34 @@ class GCovProcessor:
         for basePathData in self.base_path_data_list:
             absBasePathData = os.path.abspath(basePathData)
 
-            scanContext = GCovScanContext(self.include_filters, self.exclude_filters)
-
-            for currentDir, dirList, fileList in os.walk(absBasePathData):
-                self._scan_for_data_files(scanContext, currentDir, fileList)
-
-            dataFileList = scanContext.files_found
-
             #Process all the data files
-            for dataFilePath, dataFileName in dataFileList:
-                self._process_data_file(absBasePathData, dataFilePath, dataFileName)
+            for dataFilePath, dataFileName in self._scan_for_data_files(absBasePathData):
+                self.data_file_count += 1
 
-            #Go through all of the coverage map items and resolve the unknown counts
-            for key in self.coverage_map.keys():
-                coverageitem = self.coverage_map[key]
-                for funcGraph in coverageitem.function_graphs.values():
-                    try:
-                        funcGraph.solve_graph()
-                    except Exception as xcpt:
-                        err_msg = str(xcpt)
-                        print(err_msg, file=sys.stderr)
+                try:
+                    self._process_data_file(absBasePathData, dataFilePath, dataFileName)
+                except (GCovError, OSError, struct.error) as xcpt:
+                    err_msg = "%s: %s" % (os.path.join(dataFilePath, dataFileName), xcpt)
+                    if not self.ignore_errors:
+                        raise GCovError(err_msg) from xcpt
+                    warn(err_msg)
+
+        #Go through all of the coverage map items and resolve the unknown counts.  This has to wait
+        #until the counters from all of the data paths have been added together.
+        for coverageitem in self.coverage_map.values():
+            for funcGraph in coverageitem.function_graphs.values():
+                try:
+                    funcGraph.solve_graph()
+                except GCovError as xcpt:
+                    if not self.ignore_errors:
+                        raise
+                    warn(str(xcpt))
 
         return
 
     def reset(self):
-
-        for key in self.coverage_map.keys():
-            item = self.coverage_map.pop(key)
-            del(item)
-
-        return
-
-    def _export_trace_file(self, dataFileLeaf):
-        """
-            TODO: Continue implementing this method
-        """
-        df_leaf, df_ext = os.path.splitext(dataFileLeaf)
-
-        #Open the .info file
-        for base_path in self.base_path_data_list:
-            infoFilePath = os.path.join(base_path, df_leaf + ".info")
-            info_fh = None
-
-            coverageMap = None
-
-            with open(infoFilePath, 'w') as info_fh:
-                #Go through the coverage map items and write the information to the info file
-                info_writer = GCovInfoFileWriter("NA")
-                info_writer.write_sourcefile_section(coverageMap)
+        self.data_file_count = 0
+        self.coverage_map.clear()
 
         return
 
@@ -2906,7 +2578,7 @@ class GCovProcessor:
 
         return foundfile
 
-    def _locate_source_file(self, df_fullbase, df_leafbase, c_file):
+    def _locate_source_file(self, df_fullbase, df_leafbase, c_file, compileDir=None):
         foundfile = None
 
         if os.path.isabs(c_file) and os.path.exists(c_file) and os.path.isfile(c_file):
@@ -2974,6 +2646,11 @@ class GCovProcessor:
                             foundfile = nxt_filename
                             break
 
+        # Fall back to the directory that the compiler was run from.  The location is known even if the file
+        # is no longer there.
+        if (foundfile is None) and compileDir:
+            foundfile = os.path.join(compileDir, c_file)
+
         # Remove any base relative '/base/../../file' references from the path. 'os.path.isabs' still considers these absolute.
         if foundfile is not None:
             foundfile = os.path.abspath(foundfile)
@@ -2982,86 +2659,128 @@ class GCovProcessor:
 
     def _process_data_file(self, basePathData, dataFileDir, dataFileName):
 
-        #Break the dataFileLeaf path into its components
-        df_base, df_ext = os.path.splitext(dataFileName)
-
         df_fullpathfile = os.path.join(dataFileDir, dataFileName)
-        df_leafpathfile = df_fullpathfile[len(basePathData) + 1:]
 
-        df_fullbasefile = os.path.join(dataFileDir, df_base)
-        df_leafbasefile = df_fullbasefile[len(basePathData) + 1:]
+        df_fullbasefile, _ = os.path.splitext(df_fullpathfile)
+        df_leafbasefile = os.path.relpath(df_fullbasefile, basePathData)
+
+        #Load the data file first, so that nothing is added to the coverage map if it is not valid
+        df = GCovDataFile(df_fullpathfile)
+        df.load()
+
+        traceSummary = df.create_trace_summary()
+
+        graphFilename = self._locate_graph_file(df_fullbasefile, df_leafbasefile)
 
         coverageItem = None
 
-        if df_leafpathfile not in self.coverage_map:
-            #Pull in the GCNO graph for the data file
-            graphFilename = self._locate_graph_file(df_fullbasefile, df_leafbasefile)
-            if graphFilename is not None:
-                gf = GCovNotesFile(graphFilename)
-                gf.load()
+        if graphFilename is None:
+            #The data could be from another run of a program from one of the previous data paths
+            for item in self.coverage_map.values():
+                if item.data_leaf == df_leafbasefile and item.stamp == df.header.stamp:
+                    coverageItem = item
+                    break
 
-                funcGraphs = gf.pull_graphs()
-
-                #Go through the function graphs and locate the source files
-                for fgraph in funcGraphs:
-                    sourceFile = self._locate_source_file(df_fullbasefile, df_leafbasefile, fgraph.source)
-                    if (sourceFile is not None) and os.path.exists(sourceFile):
-                        fgraph.source = sourceFile
-
-                coverageItem = GCovCoverageMapItem(df_leafpathfile, funcGraphs)
-
-                self.coverage_map[df_leafpathfile] = coverageItem
-            else:
-                #raise IOError("Could not locate gcno file for datafile=%s" % df_leafpathfile)
-                print("Could not locate gcno file for datafile=%s" % df_leafpathfile)
-
+            if coverageItem is None:
+                warn("Could not locate gcno file for datafile=%s" % df_fullpathfile)
+                return
         else:
-            coverageItem = self.coverage_map[df_leafpathfile]
+            coverageItem = self.coverage_map.get(graphFilename)
 
-        if coverageItem is not None:
-            #Process the data file and store the counters in coverage map
-            df = GCovDataFile(df_fullpathfile)
-            df.load()
+        if coverageItem is None:
+            coverageItem = self._load_graph_file(graphFilename, df_fullbasefile, df_leafbasefile)
 
-            traceSummary = df.create_trace_summary()
+        if coverageItem.stamp != df.header.stamp:
+            raise GCovMismatchError("The data file and the gcno file are from different compilations.")
 
-            functionGraphs = coverageItem.function_graphs
+        #Make sure that all of the data matches before any of the counters are applied
+        functionGraphs = coverageItem.function_graphs
+        matchedTraces = []
 
-            for funcTrace in traceSummary.func_traces:
-                funcIdent = funcTrace.indent
+        for funcTrace in traceSummary.func_traces:
+            funcGraph = functionGraphs.get(funcTrace.indent)
 
-                if funcIdent in functionGraphs:
-                    funcGraph = functionGraphs[funcIdent]
-                    funcGraph.apply_counters(funcTrace.counters)
-                else:
-                    print("Function Identity (%s) not found..." % funcIdent)
+            if funcGraph is None:
+                warn("Function Identity (%s) not found in the gcno file for datafile=%s" % (funcTrace.indent, df_fullpathfile))
+            elif (funcGraph.lineno_checksum != funcTrace.lineno_checksum) or (funcGraph.cfg_checksum != funcTrace.cfg_checksum):
+                raise GCovMismatchError("The checksum of function '%s' does not match the gcno file." % funcGraph.name)
+            elif funcTrace.counters is not None:
+                if len(funcTrace.counters) != len(funcGraph.get_counted_arcs()):
+                    raise GCovMismatchError("The number of counters for function '%s' does not match the gcno file." % funcGraph.name)
+                matchedTraces.append((funcGraph, funcTrace))
 
-            coverageItem.object_traces = traceSummary.object_traces
-            coverageItem.program_traces = traceSummary.program_traces
+        for funcGraph, funcTrace in matchedTraces:
+            funcGraph.apply_counters(funcTrace.counters)
 
-        return
+        if graphFilename is not None:
+            self.coverage_map[graphFilename] = coverageItem
 
-    def _scan_for_data_files(self, scanContext, currentDir, fileList):
-
-        filesFound = scanContext.files_found
-
-        for filename in fileList:
-            f_base, f_ext = os.path.splitext(filename)
-            if f_ext == ".gcda":
-                filesFound.append((currentDir, filename))
-
-        return True
-
-    def _scan_for_graph_files(self, scanContext, currentDir, fileList):
-
-        filesFound = scanContext.files_found
-
-        for filename in fileList:
-            f_base, f_ext = os.path.splitext(filename)
-            if f_ext == ".gcno":
-                filesFound.append((currentDir, filename))
+        coverageItem.object_traces.extend(traceSummary.object_traces)
+        coverageItem.program_traces.extend(traceSummary.program_traces)
 
         return
+
+    def _load_graph_file(self, graphFilename, df_fullbasefile, df_leafbasefile):
+
+        try:
+            gf = GCovNotesFile(graphFilename)
+            gf.load()
+
+            funcGraphs = gf.pull_graphs()
+        except (struct.error, IndexError, TypeError, GCovError) as xcpt:
+            raise GCovFormatError("%s: %s" % (graphFilename, xcpt)) from xcpt
+
+        #Go through the function graphs and locate the source files
+        sourceNames = set()
+        for fgraph in funcGraphs:
+            sourceNames.add(fgraph.source)
+            for block in fgraph.blocks:
+                sourceNames.update(source for source, _ in block.locations)
+
+        compileDir = os.fsdecode(gf.header.cwd)
+
+        sourceMap = {}
+        for sourceName in sourceNames:
+            sourceFile = self._locate_source_file(df_fullbasefile, df_leafbasefile, sourceName, compileDir)
+            sourceMap[sourceName] = sourceFile if sourceFile is not None else sourceName
+
+        for fgraph in funcGraphs:
+            fgraph.map_sources(sourceMap)
+
+        return GCovCoverageMapItem(df_leafbasefile, funcGraphs, gf.header.stamp)
+
+    def _matches_filters(self, leafFile):
+        """
+            The patterns can match either the name of a file or its path relative to the data path.
+        """
+        names = (leafFile, os.path.basename(leafFile))
+
+        def matches(patterns):
+            return any(fnmatch.fnmatch(name, pattern) for name in names for pattern in patterns)
+
+        if len(self.include_filters) > 0 and not matches(self.include_filters):
+            return False
+
+        return not matches(self.exclude_filters)
+
+    def _scan_for_data_files(self, basePathData):
+
+        filesFound = []
+
+        for currentDir, dirList, fileList in os.walk(basePathData):
+            # Process the files in the same order on every machine
+            dirList.sort()
+
+            if not self.recursive:
+                del dirList[:]
+
+            for filename in sorted(fileList):
+                _, f_ext = os.path.splitext(filename)
+                leafFile = os.path.relpath(os.path.join(currentDir, filename), basePathData)
+                if f_ext == ".gcda" and self._matches_filters(leafFile):
+                    filesFound.append((currentDir, filename))
+
+        return filesFound
 
 def operation_capture(cmdOptions, cmdArgs):
     """
@@ -3071,7 +2790,7 @@ def operation_capture(cmdOptions, cmdArgs):
         raise OptParseError("You must specify at least one data source path to run a capture operation.")
 
     for chkpath in dataBasePathList:
-        if not os.path.exists(chkpath):
+        if not os.path.isdir(chkpath):
             raise OptParseError("The directory specified as the data path does not exist. path=%s" % chkpath)
 
     graphBasePathList = None
@@ -3079,7 +2798,7 @@ def operation_capture(cmdOptions, cmdArgs):
         graphBasePathList = cmdOptions.GRAPHPATHS
 
         for chkpath in graphBasePathList:
-            if not os.path.exists(chkpath):
+            if not os.path.isdir(chkpath):
                 raise OptParseError("The directory specified as the graph path does not exist. path=%s" % chkpath)
 
     sourceBasePathList = None
@@ -3087,8 +2806,16 @@ def operation_capture(cmdOptions, cmdArgs):
         sourceBasePathList = cmdOptions.SOURCEPATHS
 
         for chkpath in sourceBasePathList:
-            if not os.path.exists(chkpath):
+            if not os.path.isdir(chkpath):
                 raise OptParseError("The directory specified as the source code path does not exist. path=%s" % chkpath)
+
+    extendedPathList = None
+    if cmdOptions.EXTENDEDPATHS is not None:
+        extendedPathList = cmdOptions.EXTENDEDPATHS
+
+        for chkpath in extendedPathList:
+            if not os.path.isdir(chkpath):
+                raise OptParseError("The directory specified as the extended path does not exist. path=%s" % chkpath)
 
     includeFilter = "*"
     if cmdOptions.INCLUDEPATTERNS is not None:
@@ -3096,7 +2823,7 @@ def operation_capture(cmdOptions, cmdArgs):
 
     excludeFilter = ""
     if cmdOptions.EXCLUDEPATTERNS is not None:
-        includeFilter = cmdOptions.EXCLUDEPATTERNS
+        excludeFilter = cmdOptions.EXCLUDEPATTERNS
 
     if cmdOptions.OUTPUTFILE is None:
         raise OptParseError("An output file must be specified for the --capture operation.")
@@ -3108,18 +2835,21 @@ def operation_capture(cmdOptions, cmdArgs):
     if not os.path.exists(traceDir):
         os.makedirs(traceDir)
 
-    gcov_proc = GCovProcessor(dataBasePathList, graphBasePathList, sourceBasePathList, None, includeFilter, excludeFilter)
+    gcov_proc = GCovProcessor(dataBasePathList, graphBasePathList, sourceBasePathList, extendedPathList, includeFilter, excludeFilter,
+        recursive=cmdOptions.RECURSION, ignoreErrors=cmdOptions.IGNOREERRORS)
 
     gcov_proc.populate_coverage_map()
+
+    if gcov_proc.data_file_count == 0:
+        raise GCovError("No .gcda files were found in the data paths.")
+
+    if len(gcov_proc.coverage_map) == 0:
+        raise GCovError("None of the .gcda files could be processed.")
 
     gcov_proc.generate_trace_file(tracefileName)
 
     print("")
     print("Capture Completed...")
-
-    return
-
-def operation_merge(cmdOptions, cmdArgs):
 
     return
 
@@ -3159,17 +2889,9 @@ def operation_parse(cmdOptions, cmdArgs):
             gcdaFile.pull_records()
 
             for record in gcdaFile.records:
-                print(str(record))
+                record.Print()
         else:
-            print("Unknown extension '%s'" % fileExt)
-
-    return
-
-def operation_remove(cmdOptions, cmdArgs):
-
-    return
-
-def operation_zerocounters(cmdOptions, cmdArgs):
+            raise OptParseError("Unknown extension '%s', expected a .gcno or .gcda file." % fileExt)
 
     return
 
@@ -3188,20 +2910,38 @@ def validate_operation_count(cmdOptions, cmdArgs):
     if cmdOptions.ZEROCOUNTERS:
         operationCount += 1
 
-    if (operationCount == 0) or (operationCount > 1):
-        raise OptionError("You must specify just one Operation option. operationCount=%d" % operationCount, "--parse")
+    if operationCount != 1:
+        raise OptParseError("You must specify just one Operation option. operationCount=%d" % operationCount)
+
+    return
+
+def validate_implemented(cmdOptions):
+    # Fail instead of silently ignoring something that the user asked for
+    notImplemented = [("--merge", cmdOptions.MERGE),
+                      ("--remove", cmdOptions.REMOVE),
+                      ("--zerocounters", cmdOptions.ZEROCOUNTERS),
+                      ("--subtract", cmdOptions.SUBTRACTFILE),
+                      ("--checksum", cmdOptions.LINECHECKSUM),
+                      ("--derive-func-data", cmdOptions.GENFUNCDATA)]
+
+    for optionName, optionValue in notImplemented:
+        if optionValue:
+            raise OptParseError("The '%s' option is not implemented." % optionName)
 
     return
 
 def validate_options(cmdOptions, cmdArgs):
 
     validate_operation_count(cmdOptions, cmdArgs)
+    validate_implemented(cmdOptions)
 
     return
 
 def pycover_main():
-
-    print
+    """
+        Returns the exit code for the process.
+    """
+    global VERBOSE
 
     cmdUsage = "usage: %prog [options] arg1 arg2"
 
@@ -3209,14 +2949,14 @@ def pycover_main():
 
     optGrpMisc = OptionGroup(optParser, "Miscellaneous")
     optGrpMisc.add_option("-v", "--version", dest="version", action="store_true", help="Prints out the version then exits.")
-    optGrpMisc.add_option("-q", "--quiet", dest="verbose", action="store_false", help="Turn off verbose logging")
+    optGrpMisc.add_option("-q", "--quiet", dest="verbose", action="store_false", default=True, help="Turn off verbose logging")
     optParser.add_option_group(optGrpMisc)
 
     optGrpOperations = OptionGroup(optParser, "Operations")
     optGrpOperations.add_option("-c", "--capture", dest="CAPTURE", action="store_true", help="Capture coverage data.")
-    optGrpOperations.add_option("-m", "--merge", dest="MERGE", action="store_true", help="Merge all trace files into a single trace file.")
-    optGrpOperations.add_option("-r", "--remove", dest="REMOVE", action="store_true", help="Remove traces from a trace file.")
-    optGrpOperations.add_option("-z", "--zerocounters", dest="ZEROCOUNTERS", action="store_true", help="Reset all execution counts to zero.")
+    optGrpOperations.add_option("-m", "--merge", dest="MERGE", action="store_true", help="Merge all trace files into a single trace file. (not implemented)")
+    optGrpOperations.add_option("-r", "--remove", dest="REMOVE", action="store_true", help="Remove traces from a trace file. (not implemented)")
+    optGrpOperations.add_option("-z", "--zerocounters", dest="ZEROCOUNTERS", action="store_true", help="Reset all execution counts to zero. (not implemented)")
     optGrpOperations.add_option("--parse", dest="PARSE", action="store_true", help="Parse the specified file and print the contents to the console in a legible form.")
     optParser.add_option_group(optGrpOperations)
 
@@ -3225,58 +2965,48 @@ def pycover_main():
     optGrpOptions.add_option("-s", "--source-path", dest="SOURCEPATHS", action="append", help="Add path to a list of paths to scan for source code files.")
     optGrpOptions.add_option("-g", "--graph-path", dest="GRAPHPATHS", action="append", help="Add path to a list of paths to scan for graph information files (.gcno files).")
     optGrpOptions.add_option("-x", "--extended-path", dest="EXTENDEDPATHS", action="append", help="Add path to a list of directories to scan for source files and header files.")
-    optGrpOptions.add_option("-i", "--include-patterns", dest="INCLUDEPATTERNS", action="store", help="A semi-colon seperated list of patterns that are used while scanning for trace data files.")
-    optGrpOptions.add_option("-e", "--exclude-patterns", dest="EXCLUDEPATTERNS", action="store", help="A semi-colon seperated list of patterns that are used while scanning for trace data files.")
-    optGrpOptions.add_option("-o", "--output-file", dest="OUTPUTFILE", action="store", help="Write data to FILENAME instead of stdout.")
+    optGrpOptions.add_option("-i", "--include-patterns", dest="INCLUDEPATTERNS", action="store", help="A semi-colon separated list of patterns that are used while scanning for trace data files.")
+    optGrpOptions.add_option("-e", "--exclude-patterns", dest="EXCLUDEPATTERNS", action="store", help="A semi-colon separated list of patterns that are used while scanning for trace data files.")
+    optGrpOptions.add_option("-o", "--output-file", dest="OUTPUTFILE", action="store", help="The trace file (.info file) to write, required for --capture.")
 
-    optGrpOptions.add_option("--subtract", dest="SUBTRACTFILE", action="store", help="Subtract trace file.")
-    optGrpOptions.add_option("--checksum", dest="LINECHECKSUM", action="store_true", help="Enable line check summing.")
+    optGrpOptions.add_option("--subtract", dest="SUBTRACTFILE", action="store", help="Subtract trace file. (not implemented)")
+    optGrpOptions.add_option("--checksum", dest="LINECHECKSUM", action="store_true", help="Enable line check summing. (not implemented)")
     optGrpOptions.add_option("--no-checksum", dest="LINECHECKSUM", action="store_false", help="Disable line check summing.")
-    optGrpOptions.add_option("--ignore-errors", dest="IGNOREERRORS", action="store_true", help="Continue after ERRORS (gcov, source, graph).")
-    optGrpOptions.add_option("--no-recursion", dest="RECURSION", action="store_false", help="Exclude sub-directories from processing.")
+    optGrpOptions.add_option("--ignore-errors", dest="IGNOREERRORS", action="store_true", default=False, help="Skip data files that can not be processed instead of stopping.")
+    optGrpOptions.add_option("--no-recursion", dest="RECURSION", action="store_false", default=True, help="Exclude sub-directories from processing.")
     optGrpOptions.add_option("--no-markers", dest="EXCLUSIONMARKERS", action="store_false", help="Ignore exclusion markers in source code.")
-    optGrpOptions.add_option("--derive-func-data", dest="GENFUNCDATA", action="store_true", help="Generate function data from line data.")
+    optGrpOptions.add_option("--derive-func-data", dest="GENFUNCDATA", action="store_true", help="Generate function data from line data. (not implemented)")
     optParser.add_option_group(optGrpOptions)
 
+    (cmdOptions, cmdArgs) = optParser.parse_args()
+
+    if cmdOptions.version:
+        print("pycover %s" % __version__)
+        return 0
+
+    VERBOSE = cmdOptions.verbose
+
     try:
+        validate_options(cmdOptions, cmdArgs)
 
-        (cmdOptions, cmdArgs) = optParser.parse_args()
+        if cmdOptions.CAPTURE:
+            operation_capture(cmdOptions, cmdArgs)
 
-        try:
-            validate_options(cmdOptions, cmdArgs)
-
-            if cmdOptions.CAPTURE:
-                operation_capture(cmdOptions, cmdArgs)
-
-            elif cmdOptions.MERGE:
-                operation_merge(cmdOptions, cmdArgs)
-
-            elif cmdOptions.PARSE:
+        elif cmdOptions.PARSE:
+            try:
                 operation_parse(cmdOptions, cmdArgs)
+            except (struct.error, IndexError, TypeError) as xcpt:
+                raise GCovFormatError("The file is corrupt: %s" % xcpt) from xcpt
 
-            elif cmdOptions.REMOVE:
-                operation_merge(cmdOptions, cmdArgs)
+    except OptParseError as optError:
+        # Prints the usage and the message, then exits with a code of 2
+        optParser.error(str(optError))
 
-            elif cmdOptions.ZEROCOUNTERS:
-                operation_zerocounters(cmdOptions, cmdArgs)
-        except OptParseError as optError:
-            print(str(optError))
-            print("")
+    except (GCovError, OSError) as xcpt:
+        print("ERROR: %s" % xcpt, file=sys.stderr)
+        return 1
 
-            optParser.print_help()
-
-    except SystemExit:
-        print("")
-
-    return
+    return 0
 
 if __name__ == "__main__":
-    try:
-        pycover_main()
-    except:
-        import traceback
-
-        (exType, exValue, exTraceBack) = sys.exc_info()
-        traceback.print_exception(exType, exValue, exTraceBack)
-    pass
-
+    sys.exit(pycover_main())
