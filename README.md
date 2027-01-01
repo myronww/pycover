@@ -1,5 +1,30 @@
 # Description
-This repository contains information about the pycover.py script which is used to process gcov based code coverage results.  The code in this file only understands the gcc-11 gcov file formats.
+This repository contains information about the pycover.py script which is used to process gcov based code coverage results.  The code in this file understands the gcov file formats of GCC 9 through GCC 14.  Files from older versions of GCC are rejected.
+
+# Usage
+Compile with the `--coverage` option, run the program and then capture the coverage data into a `.info` file.  Python 3 is required.
+
+```bash
+python3 pycover.py --quiet --capture --data-path build --source-path src --output-file coverage.info
+```
+
+The `.info` file can be converted to HTML with the `genhtml` tool from **lcov**.  Use `--parse` to print the contents of `.gcno` and `.gcda` files.
+
+The exit code is 0 for success, 1 if the coverage data can not be processed and 2 for incorrect options.  A data file that is corrupt, or that is not from the same compilation as its notes file, is an error.  Use `--ignore-errors` to skip such files with a warning.
+
+The `--include-patterns` and `--exclude-patterns` options take a list of patterns separated by semi-colons.  A pattern can match the name of a `.gcda` file or its path relative to the data path.
+
+The `--merge`, `--remove`, `--zerocounters`, `--subtract`, `--checksum` and `--derive-func-data` options are not implemented.
+
+# Audit
+The issues found in version 1.0.0 and their fixes are described in [docs/AUDIT.md](docs/AUDIT.md).
+
+# Tests
+The tests compare the output of **pycover.py** to the output of **gcov** for each version of GCC that is installed.
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 # Progress
 
@@ -78,6 +103,12 @@ The file header is made of three data items.
 [magic] [version] [stamp]
 ```
 
+Starting with GCC 12 there is a **checksum** after the stamp.  In a notes file the header continues with the directory that the compiler was run from and a flag for the support of unexecuted blocks.
+
+```
+[magic] [version] [stamp] [checksum (GCC 12)] [cwd: STRING] [unexec_blocks: UINT32]
+```
+
 The magic ident is different for the notes and the data files.  The magic ident can be used to determine the endianness of the file, when reading.  The version is the same for both files and is derived from gcc*s version number.  The stamp value is used to synchronize note and data files and to synchronize merging within with a data file.  It need not be an absolute time stamp, merely a ticker that increments fast enough and cycles slow enough to distinguish different compile/run/compile cycles.
 
 Although the ident and version are formally 32 bit numbers, they are derived from 4 character ASCII strings.  The version number consists of the single character major version number, a two character minor version number (leading zero for versions less than 10) and a single character indicating the status of the release.  That will be **e** experimental, **p** pre-release and **r** for release.  Because, by good fortune, these are in alphabetical order, string collating can be used to compare version strings.  Be aware that the **e** designation will (naturally) be unstable and might be imcompatible with itself.  For gcc 3.4 experimental, it would be **304e** (0x33303465).  When the major version reaches 10, the letters A-Z will be used.  Assuming minor increments releases every 6 months, we have to make a major increment every 50 years.  Assuming major increments releases every 5 years, we*re ok for the next 155 years -- thats good enough for me also.
@@ -109,7 +140,9 @@ The **Record Header** can be further broken apart as a **Tag** that indicates th
 | 41..9f     | Notes File Tags |
 | a1..ff     | Data File Tags  |
 
-**Length** - is a unsigned 32 bit integer that indicates the word length of the buffer that follows.  The word size is 4 bytes so a length of 5 would mean the buffer is 4 ** 5 bytes in size.
+**Length** - is a unsigned 32 bit integer that indicates the word length of the buffer that follows.  The word size is 4 bytes so a length of 5 would mean the buffer is 4 * 5 bytes in size.  Starting with GCC 12 the length is a count of bytes instead of words.
+
+For a counter record the length can be negative, when it is interpreted as a signed integer.  This means that all of the counters are zero and that there is no buffer.  The number of counters is determined from the absolute value of the length.
 
 #### Record Buffer
 The record buffer represents a collection of value fields the structure of which is determined by the type indicated in the header.
@@ -152,6 +185,8 @@ A string which is not NULL or empty wil have a **Length**, characters and follow
 [Length: UInt32] [Characters] [Padding]
 ```
 
+Starting with GCC 12 the **Length** is a count of bytes, which includes a single NULL byte, and there is no other padding.
+
 A NULL string or empty string will have a **Length** of 0 and no buffer or padding.
 
 ```
@@ -161,16 +196,10 @@ A NULL string or empty string will have a **Length** of 0 and no buffer or paddi
 
 
 
-## Notes (.gcda) Record Formats
+## Notes (.gcno) Record Formats
 
 ```
-[Unit] [Function Graph: SECTION] [Function Graph: SECTION] ... (up-to-end of file)
-```
-
-### Unit Record
-
-```
-[Checksum: UINT32] [Source: STRING]
+[Function Graph: SECTION] [Function Graph: SECTION] ... (up-to-end of file)
 ```
 
 ### Function Graph Record
@@ -182,10 +211,10 @@ A NULL string or empty string will have a **Length** of 0 and no buffer or paddi
 #### Function Announcement
 
 #### Basic Blocks
-The **Basic Blocks** record indicates the number of blocks thar are applicable to the previously announced function.  The record contains a series of **Flag** entries that are **UINT32** values that provide information about the corresponding blocks.  There is a one to one correspondence between the **Flag** entries and the number of blocks in a functions.  The **Basic Blocks** record is a good way to determine the number of blocks that apply to a function.  The record length is used to determine the number of flag entries.  A record length of 5 would mean there are 5 **Flag** entries that follow and thus 5 blocks associated with the function.
+The **Basic Blocks** record indicates the number of blocks thar are applicable to the previously announced function.  Block 0 is always the entry block and block 1 is always the exit block.
 
 ```
-[Record Header: (tag, length)] [Flag: UInt32] ... (up-to-end of record)
+[Record Header: (tag, length)] [BlockCount: UInt32]
 ```
 
 #### Arc Set
@@ -214,56 +243,42 @@ The line set records prived an association between the basic blocks of a functio
 [LineNo: UINT32 = 0] [Source: STRING(NULL)]
 ```
 
-## Data (.gcda) Record Formats - (GCC 4.2)
-The data file contains the following records.
+## Data (.gcda) Record Formats
+The data file contains the following records, followed by a tag of zero.
 
 ```
-[Unit]  [Function Data: SECTION] ... [Object Summary: RECORD] [Program Summary: RECORD]
+[Object Summary: RECORD] [Function Data: SECTION] ... [0: UINT32]
 ```
 
-Unit consists of:
+The **Object Summary** record has the number of times that the program was run and the sum of the largest counter from each run.
 
 ```
-[Record Header: (Tag, Length)] [CheckSum: UINT32]
+[Record Header: (Tag, Length)] [Runs: UINT32] [SumMax: UINT32]
 ```
 
-A function data setion consists of:
+A function data section consists of:
 
 ```
 [Function Announce: RECORD] [Arc Counts: RECORD]
 ```
 
-The **Function Announce** record is the same as that in the note file, but without the source location.  It consists of:
+The **Function Announce** record has the same identity and checksums as the one in the notes file.  The **Length** is zero for a function that does not have any data.
 
 ```
-[Record Header: (Tag, Length)] [Ident: UINT32] [CheckSum: UINT32]
+[Record Header: (Tag, Length)] [Ident: UINT32] [LineNoCheckSum: UINT32] [CfgCheckSum: UINT32]
 ```
 
-The **Arc Counts** record gives the counter values for instrumented features.  The **Arc Counts** record does not contain a record for every ARC found in the graph detailed in the GCNO file.  The counters in this file correspond to the counters that do not have the GCOV_ARC_ON_TREE flag set.  The counters for the ARCs with GCOV_ARC_ON_TREE flag need to be computed by solving the graph for the missing counts.  See the section on **Function Graphs**...
+The **Arc Counts** record gives the counter values for the arcs that do not have the GCOV_ARC_ON_TREE flag set, in the order that the arcs are found in the notes file.  The counts for the arcs with the GCOV_ARC_ON_TREE flag need to be computed by solving the graph for the missing counts.  See the section on **Function Graphs**.
 
 ```
-[Record Header: (Tag, Length)] [Count: UINT64] ... (array-of Length / 2)
+[Record Header: (Tag, Length)] [Count: UINT64] ...
 ```
-
-The object summary's checksum is zero.  A object summary consists of:
-
-```
-[Record Header: (Tag, Length)] [CheckSum: UINT32] [Num: UINT32] [Runs: UINT32] [Sum: UINT64] [Max: UINT64] [SumMax: UINT64]
-```
-
-The about the whole program.  The checksum is used for whole program summaries and disambiguates different programs which include the same instrumented object file.  There may be suveral program summaries, each with a unique checksum.  The structure of a program summary is the same as an object summary but with a different Tag in the header.
-
-```
-[Record Header: (Tag, Length)] [CheckSum: UINT32] [Num: UINT32] [Runs: UINT32] [Sum: UINT64] [Max: UINT64] [SumMax: UINT64]
-```
-
-**NOTE:** The data file might contain information from several runs concatenated, or the data might be merged.
 
 ## Info (.info) File Format
 
 
 # Function Graphs
-The directed graphs depicted below detail how GCOV records information about the flow of a program.  The GCOV data files do not contain coutners for every ARC that is detailed in the graph of a function.  The uncounted ARCs are marked as GCOV_ARC_ON_TREE and GCOV_ARC_FAKE.  The counts for these ARCs are solved for by setting the counters of the significant ARCs in the graph and then solving the graph.  The legend below shows how these uncounted ARCs are depicted in the example function graphs below.
+The directed graphs depicted below detail how GCOV records information about the flow of a program.  The GCOV data files do not contain coutners for every ARC that is detailed in the graph of a function.  The uncounted ARCs are marked as GCOV_ARC_ON_TREE.  The counts for these ARCs are solved for by setting the counters of the significant ARCs in the graph and then solving the graph.  The legend below shows how these uncounted ARCs are depicted in the example function graphs below.
 
 ![Directed Graph Legend](images/directed-graph-legend.gif)
 

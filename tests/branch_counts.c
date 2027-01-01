@@ -12,7 +12,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-
+#include "branch_counts.h"
 int global_value = 0;
 
 void graph_simpleblock()
@@ -666,7 +666,7 @@ int main(void)
 	return EXIT_SUCCESS;
 }
 
-void func_call(int throw)
+int func_call(int throw)
 {
 	if(throw)
 	{
@@ -678,7 +678,7 @@ void func_call(int throw)
 	}
 	else
 		puts("Called 'func_call' with no-throw.");
-}
+return 0; }
 
 int func_echo(int val)
 {
