@@ -795,6 +795,8 @@ span.coverLegendCovHi
 
 import base64
 import fnmatch
+import hashlib
+import io
 import os
 import sys
 import struct
@@ -821,6 +823,11 @@ class GCovFormatError(GCovError):
         A notes or data file is corrupt, truncated or of an unsupported version.
     """
 
+class GCovTraceFormatError(GCovError):
+    """
+        A trace file (.info file) is corrupt or is not a trace file.
+    """
+
 class GCovMismatchError(GCovError):
     """
         A data file does not belong to the notes file it is being combined with.
@@ -841,9 +848,13 @@ class GCovInfoBranch:
         return
 
 class GCovInfoFunction:
-    def __init__(self, funcname, lineno, executionCount=0):
+    """
+        The execution count is None if the function was declared without any execution data.
+    """
+    def __init__(self, funcname, lineno, executionCount=0, endLineno=None):
         self.function_name = funcname
         self.line_number = lineno
+        self.end_line_number = endLineno
         self.execution_count = executionCount
 
     def increment_execution_count(self, incVal):
@@ -908,9 +919,14 @@ class GCovInfoSourcefileWriter:
         functionsHit = 0
 
         for ftrace in self.function_traces:
-            fileHandle.write("FN:%d,%s\n" % (ftrace.line_number, ftrace.function_name))
+            if ftrace.end_line_number is not None:
+                fileHandle.write("FN:%d,%d,%s\n" % (ftrace.line_number, ftrace.end_line_number, ftrace.function_name))
+            else:
+                fileHandle.write("FN:%d,%s\n" % (ftrace.line_number, ftrace.function_name))
 
         for ftrace in self.function_traces:
+            if ftrace.execution_count is None:
+                continue
             if (ftrace.execution_count > 0):
                 functionsHit = functionsHit + 1
             fileHandle.write("FNDA:%d,%s\n" % (ftrace.execution_count, ftrace.function_name))
@@ -929,9 +945,9 @@ class GCovInfoSourcefileWriter:
                 if (btrace.taken_counter is not None):
                     if btrace.taken_counter > 0:
                         branchesHit = branchesHit + 1
-                    fileHandle.write("BRDA:%d,%d,%d,%d\n" % (btrace.line_number, btrace.block_number, btrace.branch_number, btrace.taken_counter))
+                    fileHandle.write("BRDA:%d,%s,%s,%d\n" % (btrace.line_number, btrace.block_number, btrace.branch_number, btrace.taken_counter))
                 else:
-                    fileHandle.write("BRDA:%d,%d,%d,-\n" % (btrace.line_number, btrace.block_number, btrace.branch_number))
+                    fileHandle.write("BRDA:%d,%s,%s,-\n" % (btrace.line_number, btrace.block_number, btrace.branch_number))
 
             fileHandle.write("BRF:%d\n" % branchesCount)
             fileHandle.write("BRH:%d\n" % branchesHit)
@@ -1064,6 +1080,304 @@ class GCovInfoFileWriter:
 
             sourcefileWriter.write_to(self.trace_file)
 
+        return
+
+class GCovTraceSection:
+    """
+        The coverage data for one source file in a trace file.
+    """
+    def __init__(self, testname, sourcefile):
+        self.test_name = testname
+        self.sourcefile = sourcefile
+        self.functions = {}     # function name to GCovInfoFunction
+        self.branches = {}      # (line number, block, branch) to GCovInfoBranch
+        self.lines = {}         # line number to GCovInfoLine
+        return
+
+    def add_function(self, name, lineno, endLineno=None):
+        if name in self.functions:
+            function = self.functions[name]
+            if function.line_number != lineno:
+                warn("Function '%s' in '%s' is on line %d and on line %d, using line %d." % \
+                    (name, self.sourcefile, function.line_number, lineno, function.line_number))
+        else:
+            self.functions[name] = GCovInfoFunction(name, lineno, None, endLineno)
+        return
+
+    def add_function_count(self, name, count):
+        function = self.functions[name]
+        function.execution_count = (function.execution_count or 0) + count
+        return
+
+    def add_branch(self, key, taken):
+        if key not in self.branches:
+            self.branches[key] = GCovInfoBranch(*key)
+        if taken is not None:
+            self.branches[key].increment_taken_count(taken)
+        return
+
+    def add_line(self, number, count, checksum=None):
+        line = self.lines.setdefault(number, GCovInfoLine(number))
+        if (checksum is not None) and (line.check_sum is not None) and (line.check_sum != checksum):
+            raise GCovMismatchError("The checksums for line %d of '%s' are different." % (number, self.sourcefile))
+
+        line.increment_execution_count(count)
+        if checksum is not None:
+            line.set_check_sum(checksum)
+        return
+
+    def merge(self, other):
+        for function in other.functions.values():
+            self.add_function(function.function_name, function.line_number, function.end_line_number)
+            if function.execution_count is not None:
+                self.add_function_count(function.function_name, function.execution_count)
+        for key, branch in other.branches.items():
+            self.add_branch(key, branch.taken_counter)
+        for line in other.lines.values():
+            self.add_line(line.line_number, line.execution_count, line.check_sum)
+        return
+
+    def write_to(self, fileHandle):
+        writer = GCovInfoSourcefileWriter(self.sourcefile, self.test_name)
+        writer.function_traces = list(self.functions.values())
+        # Sorting is stable, so the branches of a line stay in their original order
+        writer.branch_traces = sorted(self.branches.values(), key=lambda branch: branch.line_number)
+        writer.line_traces = [self.lines[number] for number in sorted(self.lines)]
+        writer.write_to(fileHandle)
+        return
+
+class GCovTraceFile:
+    """
+        The contents of a trace file (.info file).  There is one section for each combination of a
+        test name and a source file, the counts of any repeated sections are added together.
+    """
+
+    # The totals are calculated again when the file is written
+    SUMMARY_KEYS = ("FNF", "FNH", "BRF", "BRH", "LF", "LH")
+
+    def __init__(self):
+        self.sections = {}
+        return
+
+    def load(self, filename):
+        with open(filename, 'r', encoding='utf-8', errors='surrogateescape', newline='\n') as fileHandle:
+            self.read_from(fileHandle, filename)
+        return
+
+    def read_from(self, fileHandle, filename):
+        testname = ""
+        section = None
+        skippedKeys = set()
+        lineIndex = 0
+
+        try:
+            for lineIndex, line in enumerate(fileHandle, 1):
+                line = line.rstrip("\r\n")
+                if line == "" or line.startswith("#"):
+                    continue
+
+                key, separator, value = line.partition(":")
+
+                if key == "TN" and section is None:
+                    testname = value
+                elif key == "SF" and section is None:
+                    section = GCovTraceSection(testname, value)
+                elif section is None:
+                    raise ValueError("expected a TN or SF record")
+                elif line == "end_of_record":
+                    self._add_section(section)
+                    section = None
+                elif separator == "":
+                    raise ValueError("un-recognized record")
+                elif key == "FN":
+                    self._read_function(section, value)
+                elif key == "FNDA":
+                    count, name = value.split(",", 1)
+                    if name not in section.functions:
+                        raise ValueError("function '%s' was not declared" % name)
+                    section.add_function_count(name, self._read_number(count))
+                elif key == "BRDA":
+                    number, block, rest = value.split(",", 2)
+                    branch, taken = rest.rsplit(",", 1)
+                    section.add_branch((self._read_number(number), block, branch), None if taken == "-" else self._read_number(taken))
+                elif key == "DA":
+                    number, count, *checksum = value.split(",", 2)
+                    section.add_line(self._read_number(number), self._read_number(count), checksum[0] if checksum else None)
+                elif key in ("TN", "SF"):
+                    raise ValueError("the previous section has no end_of_record")
+                elif key not in self.SUMMARY_KEYS and key not in skippedKeys:
+                    skippedKeys.add(key)
+                    warn("%s: The '%s' records are not supported and will be left out." % (filename, key))
+
+            if section is not None:
+                raise ValueError("the last section has no end_of_record")
+        except ValueError as xcpt:
+            raise GCovTraceFormatError("%s: Line %d is not valid, %s." % (filename, lineIndex, xcpt)) from xcpt
+
+        return
+
+    @staticmethod
+    def _read_number(text):
+        # The int function is not strict enough, it allows signs, spaces and underscores
+        if not (text.isascii() and text.isdigit()):
+            raise ValueError("'%s' is not a count" % text)
+        return int(text)
+
+    @staticmethod
+    def _read_function(section, value):
+        number, name = value.split(",", 1)
+
+        # Starting with version 2, lcov can include the last line of the function
+        endNumber = None
+        first, separator, rest = name.partition(",")
+        if separator != "" and first.isascii() and first.isdigit():
+            endNumber = int(first)
+            name = rest
+
+        section.add_function(name, GCovTraceFile._read_number(number), endNumber)
+        return
+
+    def _add_section(self, section):
+        key = (section.test_name, section.sourcefile)
+        if key in self.sections:
+            self.sections[key].merge(section)
+        else:
+            self.sections[key] = section
+        return
+
+    def merge(self, other):
+        """
+            Adds the counts from another trace file.  Nothing is changed if the two files do not match.
+        """
+        for key, section in other.sections.items():
+            if key in self.sections:
+                lines = self.sections[key].lines
+                for number, line in section.lines.items():
+                    checksum = lines[number].check_sum if number in lines else None
+                    if (checksum is not None) and (line.check_sum is not None) and (line.check_sum != checksum):
+                        raise GCovMismatchError("The checksums for line %d of '%s' are different." % (number, section.sourcefile))
+
+        for section in other.sections.values():
+            self._add_section(section)
+        return
+
+    def remove(self, patterns):
+        """
+            Removes the source files that match any of the patterns and returns the number removed.
+        """
+        matches = [key for key in self.sections if any(fnmatch.fnmatchcase(name, pattern) \
+            for name in (key[1], os.path.basename(key[1])) for pattern in patterns)]
+        for key in matches:
+            del self.sections[key]
+
+        return len(matches)
+
+    def subtract(self, other):
+        """
+            Subtracts the counts of another trace file, down to zero.  Test names are not compared, the
+            counts to subtract are used up by the sections for the source file in order.
+        """
+        remaining = {}
+        for section in other.sections.values():
+            if section.sourcefile not in remaining:
+                remaining[section.sourcefile] = GCovTraceSection("", section.sourcefile)
+            remaining[section.sourcefile].merge(section)
+
+        def take(item, baseline, field):
+            count = getattr(item, field)
+            available = getattr(baseline, field) if baseline is not None else None
+            if count and available:
+                used = min(count, available)
+                setattr(item, field, count - used)
+                setattr(baseline, field, available - used)
+
+        for section in self.sections.values():
+            baseline = remaining.get(section.sourcefile)
+            if baseline is None:
+                continue
+
+            for name, function in section.functions.items():
+                take(function, baseline.functions.get(name), "execution_count")
+            for number, line in section.lines.items():
+                take(line, baseline.lines.get(number), "execution_count")
+
+            blocks = {}
+            for key, branch in section.branches.items():
+                take(branch, baseline.branches.get(key), "taken_counter")
+                blocks.setdefault(key[:2], []).append(branch)
+
+            # A block where nothing is left was not executed, so none of its branches were evaluated
+            for branches in blocks.values():
+                if not any(branch.taken_counter for branch in branches):
+                    for branch in branches:
+                        branch.taken_counter = None
+
+        return
+
+    def add_checksums(self, ignoreErrors=False):
+        """
+            Adds the checksum of the source code to each line that does not have one.  The checksum is the
+            same as the one used by lcov, the base64 encoded MD5 of the line without the padding.
+        """
+        for section in self.sections.values():
+            lines = [line for line in section.lines.values() if line.check_sum is None]
+            if len(lines) == 0:
+                continue
+
+            try:
+                with open(os.fsencode(section.sourcefile), 'rb') as sourceHandle:
+                    sourceLines = sourceHandle.read().split(b"\n")
+
+                if max(line.line_number for line in lines) > len(sourceLines):
+                    raise GCovMismatchError("The source file has less lines than the coverage data.")
+            except (GCovError, OSError) as xcpt:
+                err_msg = "Could not calculate checksums for '%s': %s" % (section.sourcefile, xcpt)
+                if not ignoreErrors:
+                    raise GCovError(err_msg) from xcpt
+                warn(err_msg)
+                continue
+
+            for line in lines:
+                digest = hashlib.md5(sourceLines[line.line_number - 1]).digest()
+                line.set_check_sum(base64.b64encode(digest).rstrip(b"=").decode())
+
+        return
+
+    def remove_checksums(self):
+        for section in self.sections.values():
+            for line in section.lines.values():
+                line.set_check_sum(None)
+        return
+
+    def derive_function_data(self):
+        """
+            Adds execution counts to the functions that do not have one.  The count is taken from the first
+            line with code in the function, which ends at the start of the next function if no end is known.
+        """
+        for section in self.sections.values():
+            starts = sorted(set(function.line_number for function in section.functions.values()))
+
+            for function in section.functions.values():
+                if function.execution_count is not None:
+                    continue
+
+                end = function.end_line_number
+                if end is None:
+                    end = min((start - 1 for start in starts if start > function.line_number), default=float("inf"))
+
+                numbers = [number for number in section.lines if function.line_number <= number <= end]
+                if len(numbers) > 0:
+                    function.execution_count = section.lines[min(numbers)].execution_count
+
+        return
+
+    def write_to(self, fileHandle):
+        testname = None
+        for section in self.sections.values():
+            if section.test_name != testname:
+                testname = section.test_name
+                fileHandle.write("TN:%s\n" % testname)
+            section.write_to(fileHandle)
         return
 
 class GCovIOConst:
@@ -2513,10 +2827,15 @@ class GCovProcessor:
             Writes the coverage map to a trace file (.info file).
         """
         with open(traceFilename, 'w', encoding='utf-8', errors='surrogateescape') as traceFile:
-            infoWriter = GCovInfoFileWriter(traceFile, testname)
+            self.write_trace(traceFile, testname)
 
-            for coverageMapItem in self.coverage_map.values():
-                infoWriter.write_sourcefile_section(coverageMapItem)
+        return
+
+    def write_trace(self, fileHandle, testname=None):
+        infoWriter = GCovInfoFileWriter(fileHandle, testname)
+
+        for coverageMapItem in self.coverage_map.values():
+            infoWriter.write_sourcefile_section(coverageMapItem)
 
         return
 
@@ -2782,16 +3101,58 @@ class GCovProcessor:
 
         return filesFound
 
-def operation_capture(cmdOptions, cmdArgs):
-    """
-    """
+def get_data_paths(cmdOptions, operation):
     dataBasePathList = cmdOptions.DATAPATHS
     if (dataBasePathList is None) or (len(dataBasePathList) == 0):
-        raise OptParseError("You must specify at least one data source path to run a capture operation.")
+        raise OptParseError("You must specify at least one data source path to run a %s operation." % operation)
 
     for chkpath in dataBasePathList:
         if not os.path.isdir(chkpath):
             raise OptParseError("The directory specified as the data path does not exist. path=%s" % chkpath)
+
+    return dataBasePathList
+
+def get_output_filename(cmdOptions, operation):
+    if cmdOptions.OUTPUTFILE is None:
+        raise OptParseError("An output file must be specified for the --%s operation." % operation)
+
+    return os.path.abspath(cmdOptions.OUTPUTFILE)
+
+def write_trace_file(cmdOptions, traceData, tracefileName):
+    """
+        Applies the modifiers that were specified to the trace data, then writes the trace file.
+    """
+    subtractData = None
+    if cmdOptions.SUBTRACTFILE is not None:
+        subtractData = GCovTraceFile()
+        subtractData.load(cmdOptions.SUBTRACTFILE)
+
+    # Do this before subtracting, so that the functions in both files have a count
+    if cmdOptions.GENFUNCDATA:
+        traceData.derive_function_data()
+        if subtractData is not None:
+            subtractData.derive_function_data()
+
+    if subtractData is not None:
+        traceData.subtract(subtractData)
+
+    if cmdOptions.LINECHECKSUM:
+        traceData.add_checksums(cmdOptions.IGNOREERRORS)
+    elif cmdOptions.LINECHECKSUM is not None:
+        traceData.remove_checksums()
+
+    #Make sure the parent directory of the output tracefile exists
+    os.makedirs(os.path.dirname(tracefileName), exist_ok=True)
+
+    with open(tracefileName, 'w', encoding='utf-8', errors='surrogateescape') as traceFile:
+        traceData.write_to(traceFile)
+
+    return
+
+def operation_capture(cmdOptions, cmdArgs):
+    """
+    """
+    dataBasePathList = get_data_paths(cmdOptions, "capture")
 
     graphBasePathList = None
     if cmdOptions.GRAPHPATHS is not None:
@@ -2825,15 +3186,7 @@ def operation_capture(cmdOptions, cmdArgs):
     if cmdOptions.EXCLUDEPATTERNS is not None:
         excludeFilter = cmdOptions.EXCLUDEPATTERNS
 
-    if cmdOptions.OUTPUTFILE is None:
-        raise OptParseError("An output file must be specified for the --capture operation.")
-
-    tracefileName = os.path.abspath(cmdOptions.OUTPUTFILE)
-
-    #Make sure the parent directory of the output tracefile exists
-    traceDir = os.path.dirname(tracefileName)
-    if not os.path.exists(traceDir):
-        os.makedirs(traceDir)
+    tracefileName = get_output_filename(cmdOptions, "capture")
 
     gcov_proc = GCovProcessor(dataBasePathList, graphBasePathList, sourceBasePathList, extendedPathList, includeFilter, excludeFilter,
         recursive=cmdOptions.RECURSION, ignoreErrors=cmdOptions.IGNOREERRORS)
@@ -2846,10 +3199,98 @@ def operation_capture(cmdOptions, cmdArgs):
     if len(gcov_proc.coverage_map) == 0:
         raise GCovError("None of the .gcda files could be processed.")
 
-    gcov_proc.generate_trace_file(tracefileName)
+    buffer = io.StringIO()
+    gcov_proc.write_trace(buffer)
+    buffer.seek(0)
+
+    traceData = GCovTraceFile()
+    traceData.read_from(buffer, "captured data")
+
+    write_trace_file(cmdOptions, traceData, tracefileName)
 
     print("")
     print("Capture Completed...")
+
+    return
+
+def operation_merge(cmdOptions, cmdArgs):
+    """
+        Adds the counts of all of the trace files in the arguments together.
+    """
+    if len(cmdArgs) == 0:
+        raise OptParseError("The '--merge' option requires at least one trace file as an argument.")
+
+    tracefileName = get_output_filename(cmdOptions, "merge")
+
+    traceData = GCovTraceFile()
+    mergedCount = 0
+
+    for inputFile in cmdArgs:
+        try:
+            inputData = GCovTraceFile()
+            inputData.load(inputFile)
+            traceData.merge(inputData)
+            mergedCount += 1
+        except (GCovError, OSError) as xcpt:
+            if not cmdOptions.IGNOREERRORS:
+                raise
+            warn("Skipping trace file '%s': %s" % (inputFile, xcpt))
+
+    if mergedCount == 0:
+        raise GCovError("None of the trace files could be read.")
+
+    write_trace_file(cmdOptions, traceData, tracefileName)
+
+    print("Merged %d trace files." % mergedCount)
+
+    return
+
+def operation_remove(cmdOptions, cmdArgs):
+    """
+        Removes source files from a trace file.  The first argument is the trace file and the rest are
+        the patterns for the source files.
+    """
+    if len(cmdArgs) < 2:
+        raise OptParseError("The '--remove' option requires a trace file and at least one pattern as arguments.")
+
+    tracefileName = get_output_filename(cmdOptions, "remove")
+
+    traceData = GCovTraceFile()
+    traceData.load(cmdArgs[0])
+
+    removedCount = traceData.remove(cmdArgs[1:])
+    if removedCount == 0:
+        warn("None of the source files in '%s' match the patterns." % cmdArgs[0])
+
+    write_trace_file(cmdOptions, traceData, tracefileName)
+
+    print("Removed %d source files." % removedCount)
+
+    return
+
+def operation_zerocounters(cmdOptions, cmdArgs):
+    """
+        Deletes the data files, a program starts counting from zero when its data file does not exist.
+    """
+    if len(cmdArgs) > 0:
+        raise OptParseError("The '--zerocounters' option does not take arguments, use --data-path.")
+
+    dataBasePathList = get_data_paths(cmdOptions, "zerocounters")
+
+    gcov_proc = GCovProcessor(dataBasePathList, includeFilter=cmdOptions.INCLUDEPATTERNS,
+        excludeFilter=cmdOptions.EXCLUDEPATTERNS, recursive=cmdOptions.RECURSION)
+
+    # A file can be found more than once if the data paths overlap
+    dataFiles = set()
+    for basePathData in dataBasePathList:
+        for dataFilePath, dataFileName in gcov_proc._scan_for_data_files(os.path.abspath(basePathData)):
+            dataFiles.add(os.path.join(os.path.realpath(dataFilePath), dataFileName))
+
+    for dataFile in sorted(dataFiles):
+        vprint("Deleting %s" % dataFile)
+        os.remove(dataFile)
+
+    print("Deleted %d data files." % len(dataFiles))
 
     return
 
@@ -2915,25 +3356,23 @@ def validate_operation_count(cmdOptions, cmdArgs):
 
     return
 
-def validate_implemented(cmdOptions):
+def validate_modifiers(cmdOptions):
     # Fail instead of silently ignoring something that the user asked for
-    notImplemented = [("--merge", cmdOptions.MERGE),
-                      ("--remove", cmdOptions.REMOVE),
-                      ("--zerocounters", cmdOptions.ZEROCOUNTERS),
-                      ("--subtract", cmdOptions.SUBTRACTFILE),
-                      ("--checksum", cmdOptions.LINECHECKSUM),
-                      ("--derive-func-data", cmdOptions.GENFUNCDATA)]
+    if cmdOptions.CAPTURE or cmdOptions.MERGE or cmdOptions.REMOVE:
+        return
 
-    for optionName, optionValue in notImplemented:
+    for optionName, optionValue in (("--subtract", cmdOptions.SUBTRACTFILE),
+                                    ("--checksum", cmdOptions.LINECHECKSUM),
+                                    ("--derive-func-data", cmdOptions.GENFUNCDATA)):
         if optionValue:
-            raise OptParseError("The '%s' option is not implemented." % optionName)
+            raise OptParseError("The '%s' option can only be used with --capture, --merge or --remove." % optionName)
 
     return
 
 def validate_options(cmdOptions, cmdArgs):
 
     validate_operation_count(cmdOptions, cmdArgs)
-    validate_implemented(cmdOptions)
+    validate_modifiers(cmdOptions)
 
     return
 
@@ -2954,9 +3393,9 @@ def pycover_main():
 
     optGrpOperations = OptionGroup(optParser, "Operations")
     optGrpOperations.add_option("-c", "--capture", dest="CAPTURE", action="store_true", help="Capture coverage data.")
-    optGrpOperations.add_option("-m", "--merge", dest="MERGE", action="store_true", help="Merge all trace files into a single trace file. (not implemented)")
-    optGrpOperations.add_option("-r", "--remove", dest="REMOVE", action="store_true", help="Remove traces from a trace file. (not implemented)")
-    optGrpOperations.add_option("-z", "--zerocounters", dest="ZEROCOUNTERS", action="store_true", help="Reset all execution counts to zero. (not implemented)")
+    optGrpOperations.add_option("-m", "--merge", dest="MERGE", action="store_true", help="Merge all of the trace files in the arguments into a single trace file.")
+    optGrpOperations.add_option("-r", "--remove", dest="REMOVE", action="store_true", help="Remove the source files that match patterns from a trace file.  The arguments are the trace file followed by the patterns.")
+    optGrpOperations.add_option("-z", "--zerocounters", dest="ZEROCOUNTERS", action="store_true", help="Reset all execution counts to zero by deleting the .gcda files in the data paths.")
     optGrpOperations.add_option("--parse", dest="PARSE", action="store_true", help="Parse the specified file and print the contents to the console in a legible form.")
     optParser.add_option_group(optGrpOperations)
 
@@ -2967,15 +3406,15 @@ def pycover_main():
     optGrpOptions.add_option("-x", "--extended-path", dest="EXTENDEDPATHS", action="append", help="Add path to a list of directories to scan for source files and header files.")
     optGrpOptions.add_option("-i", "--include-patterns", dest="INCLUDEPATTERNS", action="store", help="A semi-colon separated list of patterns that are used while scanning for trace data files.")
     optGrpOptions.add_option("-e", "--exclude-patterns", dest="EXCLUDEPATTERNS", action="store", help="A semi-colon separated list of patterns that are used while scanning for trace data files.")
-    optGrpOptions.add_option("-o", "--output-file", dest="OUTPUTFILE", action="store", help="The trace file (.info file) to write, required for --capture.")
+    optGrpOptions.add_option("-o", "--output-file", dest="OUTPUTFILE", action="store", help="The trace file (.info file) to write, required for --capture, --merge and --remove.")
 
-    optGrpOptions.add_option("--subtract", dest="SUBTRACTFILE", action="store", help="Subtract trace file. (not implemented)")
-    optGrpOptions.add_option("--checksum", dest="LINECHECKSUM", action="store_true", help="Enable line check summing. (not implemented)")
-    optGrpOptions.add_option("--no-checksum", dest="LINECHECKSUM", action="store_false", help="Disable line check summing.")
-    optGrpOptions.add_option("--ignore-errors", dest="IGNOREERRORS", action="store_true", default=False, help="Skip data files that can not be processed instead of stopping.")
+    optGrpOptions.add_option("--subtract", dest="SUBTRACTFILE", action="store", help="Subtract the counts in this trace file from the output.")
+    optGrpOptions.add_option("--checksum", dest="LINECHECKSUM", action="store_true", help="Add a checksum of the source code to each line of the output.")
+    optGrpOptions.add_option("--no-checksum", dest="LINECHECKSUM", action="store_false", help="Leave checksums out of the output.")
+    optGrpOptions.add_option("--ignore-errors", dest="IGNOREERRORS", action="store_true", default=False, help="Skip files that can not be processed instead of stopping.")
     optGrpOptions.add_option("--no-recursion", dest="RECURSION", action="store_false", default=True, help="Exclude sub-directories from processing.")
     optGrpOptions.add_option("--no-markers", dest="EXCLUSIONMARKERS", action="store_false", help="Ignore exclusion markers in source code.")
-    optGrpOptions.add_option("--derive-func-data", dest="GENFUNCDATA", action="store_true", help="Generate function data from line data. (not implemented)")
+    optGrpOptions.add_option("--derive-func-data", dest="GENFUNCDATA", action="store_true", help="Generate the execution counts that are missing for functions from line data.")
     optParser.add_option_group(optGrpOptions)
 
     (cmdOptions, cmdArgs) = optParser.parse_args()
@@ -2991,6 +3430,15 @@ def pycover_main():
 
         if cmdOptions.CAPTURE:
             operation_capture(cmdOptions, cmdArgs)
+
+        elif cmdOptions.MERGE:
+            operation_merge(cmdOptions, cmdArgs)
+
+        elif cmdOptions.REMOVE:
+            operation_remove(cmdOptions, cmdArgs)
+
+        elif cmdOptions.ZEROCOUNTERS:
+            operation_zerocounters(cmdOptions, cmdArgs)
 
         elif cmdOptions.PARSE:
             try:

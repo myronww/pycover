@@ -6,7 +6,7 @@
 
 PyCover 1.0.0 could not capture coverage from GCC 11, the one version it documented as supported. With GCC 9 and 10 it ran, but the results were wrong. Every failure exited with code 0, so a build script could not detect it.
 
-The audit found 36 issues: 5 critical, 10 high, 12 medium and 9 low. 35 are fixed. One (M-08) is partly fixed: six advertised options were never implemented, and now report an error instead of silently doing nothing.
+The audit found 36 issues: 5 critical, 10 high, 12 medium and 9 low. All of them are fixed. The six advertised options in M-08 that were never implemented were added in a follow-up change.
 
 After the fixes, the line, branch and function counts match `gcov` for the C and C++ test programs at `-O0` with GCC 9, 10, 11, 12, 13 and 14. There is one deliberate difference at shared lines, described under [Verification](#verification).
 
@@ -68,7 +68,7 @@ These are failures in specific situations, or misleading behaviour.
 | M-05 | 2862 `reset` | Raised `RuntimeError` if the coverage map was not empty. | The map is cleared. |
 | M-06 | 3066 `operation_capture` | Reported success when there were no data files. | This is an error. |
 | M-07 | 3211, 3212 | `--version` failed with a usage error and `--quiet` had no effect. | Both work. |
-| M-08 | 3122, 3168, 3172 | `--merge`, `--remove` and `--zerocounters` did nothing and reported success. `--subtract`, `--checksum` and `--derive-func-data` were ignored. | **Partly fixed.** They report that they are not implemented, and the help says so. |
+| M-08 | 3122, 3168, 3172 | `--merge`, `--remove` and `--zerocounters` did nothing and reported success. `--subtract`, `--checksum` and `--derive-func-data` were ignored. | All six are implemented. They are described in the README. |
 | M-09 | 3202 | `--extended-path`, `--no-recursion` and `--ignore-errors` were ignored. | All three are implemented. |
 | M-10 | 744, 753 | The CSS and PNG writers ignored the folder argument. The PNG writer always failed with a `TypeError`. | Files are written to the folder in binary mode. |
 | M-11 | 1372 `save`, 1454, 1616, 1634 | Saving always failed. The header was incomplete, and strings and records were encoded incorrectly. | Saved files are identical to the files that were loaded. |
@@ -84,7 +84,7 @@ These are failures in specific situations, or misleading behaviour.
 | L-04 | 956 | Two names for one source file produced duplicate sections. | One section is written for each file. |
 | L-05 | 1903, 928, 2278 | The program summary and solver used the built-in `sum` function as a value. Line checksums were formatted as numbers, although they are text. | Corrected, or removed where obsolete. |
 | L-06 | 2870 and others | Unreachable and unfinished code, such as `_export_trace_file`. | Removed. |
-| L-07 | `tests/` | There were no automated tests. `branch_counts.c` did not compile with GCC 14. | 24 tests were added. The prototypes are in a new header, so line numbers still match the reference files. |
+| L-07 | `tests/` | There were no automated tests. `branch_counts.c` did not compile with GCC 14. | 37 tests were added. The prototypes are in a new header, so line numbers still match the reference files. |
 | L-08 | `tests/makefile` | The default target did nothing, the tool names `geninfo.pl` and `genhtml.pl` are not the ones that lcov installs, and `clean` deleted the committed `html_ref` files. | The targets work, and `clean` only removes generated files. |
 | L-09 | `README.md`, `.DS_Store` | The format description was for GCC 4.2, and there were no usage instructions. A macOS system file was committed. | The README is updated and the file is removed. |
 
@@ -92,7 +92,7 @@ These are failures in specific situations, or misleading behaviour.
 
 | Check | Result |
 | --- | --- |
-| New test suite, fixed code | 24 of 24 tests pass |
+| New test suite, fixed code | 37 of 37 tests pass, including the tests for the options in M-08 |
 | New test suite, original code | Fails |
 | C and C++ programs at `-O0`, GCC 9 to 14, compared with `gcov` | Identical in the test suite |
 | 240 randomly generated C programs at `-O0`, `-O1` and `-O2` compared with `gcov` | 236 identical, 4 with the difference described below |
@@ -103,7 +103,6 @@ These are failures in specific situations, or misleading behaviour.
 
 ## Remaining items
 
-- The six options in M-08 need to be implemented or removed.
 - HTML report generation is listed as in progress in the README. The `.info` files work with `genhtml` in the meantime.
 - Only code that was run is included. An object file without a `.gcda` file does not appear in the report.
 - GCC 15 and later, and Clang, were not tested.

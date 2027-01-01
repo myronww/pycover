@@ -14,7 +14,26 @@ The exit code is 0 for success, 1 if the coverage data can not be processed and 
 
 The `--include-patterns` and `--exclude-patterns` options take a list of patterns separated by semi-colons.  A pattern can match the name of a `.gcda` file or its path relative to the data path.
 
-The `--merge`, `--remove`, `--zerocounters`, `--subtract`, `--checksum` and `--derive-func-data` options are not implemented.
+## Working with trace files
+
+```bash
+# Add the counts of several trace files together
+python3 pycover.py --merge unit.info system.info --output-file all.info
+
+# Leave out source files, the patterns match a full path or a file name
+python3 pycover.py --remove all.info '/usr/*' '*.y' --output-file project.info
+
+# Delete the .gcda files, so that the next run of the program starts counting from zero
+python3 pycover.py --zerocounters --data-path build
+```
+
+**--zerocounters** permanently deletes the data files below the data paths.  It follows `--include-patterns`, `--exclude-patterns` and `--no-recursion`.
+
+These options change the output of `--capture`, `--merge` and `--remove`:
+
+* `--subtract FILE` subtracts the counts in a trace file, for example to leave out the coverage of a program's startup.  Counts do not go below zero.
+* `--checksum` adds a checksum of the source code to each line, in the same format as **lcov**.  The source files are required.  Merging fails if the checksums of a line are different.  Use `--no-checksum` to leave them out.
+* `--derive-func-data` sets the execution count of functions that do not have one, using the first line with code in the function.  This is an estimate, it is too high if that line is executed more than once in a call.  Captured data always has function counts.
 
 # Audit
 The issues found in version 1.0.0 and their fixes are described in [docs/AUDIT.md](docs/AUDIT.md).
